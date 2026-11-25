@@ -70,7 +70,7 @@ struct RefreshTokenPolicyTests {
         let store = MockTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store)
 
-        await #expect(throws: OIDCError.signedOut) {
+        await #expect(throws: AuthError.signedOut) {
             _ = try await interceptor.intercept(request: request, chain: chain(store, failure: Self.status(401)))
         }
 
@@ -113,7 +113,7 @@ struct RefreshTokenPolicyTests {
         let store = MockTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
-        await #expect(throws: OIDCError.signedOut) {
+        await #expect(throws: AuthError.signedOut) {
             _ = try await interceptor.intercept(request: request, chain: chain(store))
         }
 
@@ -267,7 +267,7 @@ struct RefreshTokenPolicyTests {
         }
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
-        await #expect(throws: OIDCError.signedOut) {
+        await #expect(throws: AuthError.signedOut) {
             _ = try await interceptor.intercept(request: request, chain: chain(store))
         }
 

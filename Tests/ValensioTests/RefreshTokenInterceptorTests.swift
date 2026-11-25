@@ -52,7 +52,7 @@ class RefreshTokenInterceptorTests {
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: tokenStore)
 
         var chainCalled = 0
-        await #expect(throws: OIDCError.signedOut) {
+        await #expect(throws: AuthError.signedOut) {
             let request = HttpRequest(urlRequest: URLRequest(url: URL.httpbin), body: nil)
             let _ = try await interceptor.intercept(request: request) { _ in
                 chainCalled += 1
@@ -76,7 +76,7 @@ class RefreshTokenInterceptorTests {
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: tokenStore)
 
         var chainCalled = 0
-        await #expect(throws: OIDCError.signedOut) {
+        await #expect(throws: AuthError.signedOut) {
             let request = HttpRequest(urlRequest: URLRequest(url: URL.httpbin), body: nil)
             let _ = try await interceptor.intercept(request: request) { _ in
                 chainCalled += 1

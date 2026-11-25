@@ -37,9 +37,3 @@ public struct HttpStatusError: Error {
         headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
     }
 }
-
-public enum OIDCError: Error {
-    case codeNotFound
-    case invalidToken
-    case signedOut
-}

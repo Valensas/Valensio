@@ -2,7 +2,7 @@
 
 A lightweight, async/await HTTP client for Apple platforms, built on `URLSession`.
 
-Valensio provides a small, composable API with a request pipeline, interceptors, pluggable body encoding and decoding, and first-class OpenID Connect (OIDC) support.
+Valensio provides a small, composable API with a request pipeline, interceptors, pluggable body encoding and decoding, and OAuth 2.0 and OpenID Connect (OIDC) clients.
 
 ## Features
 
@@ -12,7 +12,9 @@ Valensio provides a small, composable API with a request pipeline, interceptors,
   - `BasicAuthInterceptor` — Adds HTTP Basic authentication.
   - `BearerTokenInterceptor` — Attaches bearer tokens from a token store.
   - `RefreshTokenInterceptor` — Automatically refreshes expired tokens on `401` responses and retries the request, signing out on failure. Requests failing together share one refresh, and a refresh token is never sent twice. When to refresh, when to sign out and whether to retry the refresh are configurable (see [Token refresh](#token-refresh)).
-- **OIDC** — `OIDCClient` provides sign-in through `ASWebAuthenticationSession`, token refresh, and sign-out, along with token-expiry inspection (`TokenExpiry`) for PASETO/JWT.
+- **OAuth 2.0** — `OAuth2Client`: authorization code grant with PKCE and `state`, refresh, revocation, public or confidential clients, and authorization server metadata discovery.
+- **OIDC** — `OIDCClient`, built on `OAuth2Client`: discovery, `openid` scope, `nonce`, ID token, and RP-initiated logout. Sign-in uses `WebAuthenticationSession`.
+- **Token expiry** — `TokenExpiry` inspects the `exp` claim of PASETO/JWT tokens.
 - **Body encoding** — Supports JSON, `application/x-www-form-urlencoded` (`URLFormEncoder`), and streamed `multipart/form-data` (`MultipartFormDataEncoder`), including file uploads.
 
 ## Requirements
@@ -74,6 +76,127 @@ let created: Item = try await client.request(
 )
 ```
 
+### OAuth 2.0 and OpenID Connect
+
+`OAuth2Client` implements plain OAuth 2.0. `OIDCClient` wraps an `OAuth2Client` and adds the OpenID Connect layer on top. Both conform to `TokenRefresher`, so either can drive `RefreshTokenInterceptor`.
+
+| Layer | Type | Specs |
+| --- | --- | --- |
+| Bearer auth | `BearerTokenInterceptor`, `RefreshTokenInterceptor` | RFC 6750 |
+| OAuth 2.0 | `OAuth2Client`, `OAuth2Token` | RFC 6749, 7636 (PKCE), 7009 (revocation), 8414 (metadata) |
+| OIDC | `OIDCClient`, `OIDCToken` | OIDC Core, Discovery, RP-Initiated Logout |
+
+#### OAuth2Client
+
+Use `OAuth2Client` with an OAuth 2.0 server that is not an OpenID Provider, or when you don't need an ID token.
+
+```swift
+import SwiftUI
+import Valensio
+
+let oauth2 = OAuth2Client(
+    configuration: OAuth2Configuration(
+        clientId: "ios-app",
+        clientAuthentication: .none,              // public client; .clientSecretBasic / .clientSecretPost also available
+        appScheme: "myapp",                       // redirect URI: myapp:/login
+        scopes: ["read", "write"]
+    ),
+    metadata: .discovery(issuer: URL(string: "https://auth.example.com")!)
+    // or a server without discovery:
+    // metadata: .fixed(AuthorizationServerMetadata(
+    //     authorizationEndpoint: URL(string: "https://auth.example.com/authorize")!,
+    //     tokenEndpoint: URL(string: "https://auth.example.com/token")!,
+    //     revocationEndpoint: URL(string: "https://auth.example.com/revoke")!
+    // ))
+)
+
+struct SignInButton: View {
+    @Environment(\.webAuthenticationSession) private var webAuthenticationSession
+    let store: OAuth2TokenStore
+
+    var body: some View {
+        Button("Sign in") {
+            Task {
+                // Opens the authorization page, checks `state`, and exchanges the code with the PKCE verifier.
+                store.token = try await oauth2.authorize(using: webAuthenticationSession)
+            }
+        }
+    }
+}
+```
+
+To present the authorization page yourself, build the request first and pass the redirect URL back:
+
+```swift
+let request = try await oauth2.makeAuthorizationRequest()
+// Open request.url, then wait for the redirect to myapp:/login?code=...&state=...
+let token = try await oauth2.handleCallback(redirectURL, for: request)
+```
+
+Call your API with the token, refreshing it automatically on `401`. The token store must be a class, so both interceptors see the same token:
+
+```swift
+final class OAuth2TokenStore: TokenStore {
+    var token: OAuth2Token?                       // persist it, e.g. in the Keychain
+}
+
+let store = OAuth2TokenStore()
+let api = UrlHttpClient(
+    baseUrl: URL(string: "https://api.example.com")!,
+    decoder: JSONDecoder(),
+    encoder: JSONEncoder(),
+    interceptors: [
+        RefreshTokenInterceptor(refresher: oauth2, tokenStore: store),
+        BearerTokenInterceptor(tokenStore: store), // sends the access token
+    ]
+)
+```
+
+On sign-out, revoke the refresh token (this needs a `revocation_endpoint`) and clear the store:
+
+```swift
+if let refreshToken = store.token?.refreshToken {
+    try await oauth2.revoke(refreshToken, hint: .refreshToken)
+}
+store.token = nil
+```
+
+#### OIDCClient
+
+```swift
+let oidc = OIDCClient(
+    issuer: URL(string: "https://id.example.com/realms/app")!,
+    configuration: OIDCConfiguration(
+        oauth2: OAuth2Configuration(
+            clientId: "ios-app",
+            clientAuthentication: .none,          // public client; .clientSecretBasic / .clientSecretPost also available
+            appScheme: "myapp",                   // redirect URI: myapp:/login
+            scopes: ["email", "profile"]          // "openid" is always added
+        ),
+        bearerSource: .accessToken                // or .idToken if your API expects the ID token
+    )
+)
+
+let token = try await oidc.signIn(using: webAuthenticationSession)
+try await oidc.signOut(token: token)            // revokes the refresh token, then ends the session
+```
+
+`OIDCClient` also offers `makeAuthorizationRequest()` and `handleCallback(_:for:)`, and works with the interceptors in the same way, using an `OIDCToken` store.
+
+The ID token's `nonce` is checked, but its signature, `iss` and `aud` are not verified.
+
+#### Known gaps
+
+ID token validation (OIDC Core §3.1.3.7) is incomplete. These checks are not implemented, so there are no tests for them yet:
+
+- **Signature:** verify against the provider's keys from `jwks_uri` (step 6).
+- **`iss`:** must equal the discovered issuer (step 2).
+- **`aud` and `azp`:** must contain the client ID; `azp` must be the client ID when there are several audiences (steps 3–5).
+- **`exp` and `iat`:** the token must not be expired, with a clock-skew allowance (steps 9–10).
+- **`at_hash`:** must match the access token, when present (§3.1.3.8).
+
+The OAuth 2.0 steps that `OIDCClient` delegates to `OAuth2Client` are tested in `OAuth2ClientTests` and not repeated in `OIDCClientTests`.
+
 ### Token refresh
 
 `RefreshTokenInterceptor` takes a `RefreshTokenConfiguration`. Every option defaults to the original behaviour: refresh on any `401`, sign out on any refresh error or on a `401` after the refresh, and no retry.
@@ -115,6 +238,27 @@ Run the tests with:
 ```sh
 swift test
 ```
+
+## Technical debt
+
+Items to revisit. For the missing ID token checks, see [Known gaps](#known-gaps).
+
+### Deprecated `WebAuthenticationSession` API
+
+`UIAuthenticator` mirrors the SwiftUI `WebAuthenticationSession.authenticate(using:callbackURLScheme:preferredBrowserSession:)` method, which is deprecated. Its replacement, `authenticate(using:callback:preferredBrowserSession:additionalHeaderFields:)`, needs iOS 17.4, macOS 14.4, watchOS 10.4, tvOS 17.4 or visionOS 1.1. The package currently supports iOS 15 and macOS 13, and sign-in needs iOS 16.4 / macOS 13.3.
+
+The replacement adds two things the current protocol can't express:
+
+- **`ASWebAuthenticationSession.Callback`** accepts `.https(host:path:)` redirects, not only custom URL schemes. Claimed HTTPS redirects are safer than custom schemes, which another app can register too (RFC 8252 §7.2, §8.1).
+- **`additionalHeaderFields`** sends extra headers with the authorization request.
+
+Options:
+
+1. Change `UIAuthenticator` to take a `Callback` and header fields, and raise the sign-in availability to iOS 17.4 / macOS 14.4.
+2. Keep both: use the new method on iOS 17.4+ and fall back to the deprecated one on older systems, using `#available` in the `WebAuthenticationSession` conformance.
+3. Wait until the minimum deployment target reaches iOS 17.4 / macOS 14.4, then switch outright.
+
+Whichever is chosen, `OAuth2Configuration.redirectURI` would also need to allow HTTPS redirect URIs. Today `present(_:using:)` uses only the redirect URI's scheme.
 
 ## License
 

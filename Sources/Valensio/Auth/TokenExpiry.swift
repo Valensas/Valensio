@@ -48,26 +48,11 @@ public enum TokenExpiry {
             payloadSegmentIndex = 1
         }
 
-        let base64URL = segments[payloadSegmentIndex]
-
-        // 2. Convert Base64URL to standard Base64 characters and apply padding
-        var base64 =
-            base64URL
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-
-        let remainder = base64.count % 4
-        if remainder == 1 {
-            return true  // Invalid Base64 length
-        } else if remainder > 0 {
-            base64 += String(repeating: "=", count: 4 - remainder)
-        }
-
-        guard let decodedData = Data(base64Encoded: base64) else {
+        guard let decodedData = JWTPayload.base64URLDecode(segments[payloadSegmentIndex]) else {
             return true
         }
 
-        // 3. Extract JSON payload data depending on token type architecture
+        // 2. Extract JSON payload data depending on token type architecture
         let jsonData: Data
         switch format {
         case .pasetoV4Public:
@@ -80,11 +65,8 @@ public enum TokenExpiry {
             jsonData = decodedData
         }
 
-        // 4. Parse JSON claims dictionary and extract 'exp'
-        guard
-            let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-            let exp = json["exp"]
-        else {
+        // 3. Parse JSON claims dictionary and extract 'exp' (RFC 7519 §4.1.4)
+        guard let json = JWTPayload.claims(from: jsonData), let exp = json["exp"] else {
             return true
         }
 
