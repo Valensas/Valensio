@@ -1,5 +1,5 @@
 //
-//  OAuth2Interceptor.swift
+//  RefreshTokenInterceptor.swift
 //  Valensio
 //
 //  Created by Moray Baruh on 10.04.2025.
@@ -10,7 +10,8 @@ import Foundation
 
 public protocol TokenRefresher<Credential>: Sendable {
     associatedtype Credential: BearerCredential
-    func getToken(fromRefreshToken token: String) async throws -> Credential
+    /// Returns a new credential for `credential` using its refresh token (RFC 6749 §6).
+    func refresh(_ credential: Credential) async throws -> Credential
 }
 
 public protocol TokenStore<Credential> {
@@ -81,7 +82,7 @@ where Refresher.Credential == Store.Credential {
             }
             logger.warning("Error refreshing token, signing out user: \(error)")
             signOut(ifStillUsing: staleBearer)
-            throw OIDCError.signedOut
+            throw AuthError.signedOut
         }
 
         let retriedBearer = tokenStore.token?.bearerToken
@@ -95,7 +96,7 @@ where Refresher.Credential == Store.Credential {
             if let retriedBearer {
                 signOut(ifStillUsing: retriedBearer)
             }
-            throw OIDCError.signedOut
+            throw AuthError.signedOut
         }
     }
 
@@ -107,10 +108,11 @@ where Refresher.Credential == Store.Credential {
             return
         }
         guard let refreshToken = current.refreshToken else {
-            throw OIDCError.invalidToken
+            throw AuthError.missingRefreshToken
         }
 
         let refreshed = try await coordinator.refresh(
+            credential: current,
             refreshToken: refreshToken,
             refresher: tokenRefresher,
             retryPolicy: configuration.retryPolicy
@@ -207,8 +209,7 @@ public struct SignOutPolicy: Sendable {
     /// server error) keeps it, so a later request can refresh again.
     public static let onInvalidGrant = SignOutPolicy { error in
         guard let error = error as? HttpStatusError, error.status == 400 else { return false }
-        let body = try? JSONDecoder().decode(OAuthErrorBody.self, from: error.data)
-        return body?.error == "invalid_grant"
+        return OAuth2ErrorResponse(error)?.error == "invalid_grant"
     }
 
     public static func custom(_ predicate: @escaping @Sendable (any Error) -> Bool) -> SignOutPolicy {
@@ -247,6 +248,7 @@ private actor RefreshCoordinator<Refresher: TokenRefresher> {
     private var lastRefresh: (refreshToken: String, credential: Refresher.Credential)?
 
     func refresh(
+        credential: Refresher.Credential,
         refreshToken: String,
         refresher: Refresher,
         retryPolicy: RetryPolicy?
@@ -260,11 +262,16 @@ private actor RefreshCoordinator<Refresher: TokenRefresher> {
             }
             // Another session's refresh: let it finish, then refresh this one.
             _ = try? await inFlight.task.value
-            return try await refresh(refreshToken: refreshToken, refresher: refresher, retryPolicy: retryPolicy)
+            return try await refresh(
+                credential: credential,
+                refreshToken: refreshToken,
+                refresher: refresher,
+                retryPolicy: retryPolicy
+            )
         }
 
         let task = Task {
-            try await Self.refresh(refreshToken: refreshToken, refresher: refresher, retryPolicy: retryPolicy)
+            try await Self.refresh(credential: credential, refresher: refresher, retryPolicy: retryPolicy)
         }
         inFlight = (refreshToken, task)
         defer { inFlight = nil }
@@ -275,14 +282,14 @@ private actor RefreshCoordinator<Refresher: TokenRefresher> {
     }
 
     private static func refresh(
-        refreshToken: String,
+        credential: Refresher.Credential,
         refresher: Refresher,
         retryPolicy: RetryPolicy?
     ) async throws -> Refresher.Credential {
         var attempt = 0
         while true {
             do {
-                return try await refresher.getToken(fromRefreshToken: refreshToken)
+                return try await refresher.refresh(credential)
             } catch {
                 guard let retryPolicy, retryPolicy.shouldRetry(error, attempt: attempt) else { throw error }
                 let delay = retryPolicy.delay(beforeRetry: attempt)
@@ -291,11 +298,6 @@ private actor RefreshCoordinator<Refresher: TokenRefresher> {
             }
         }
     }
-}
-
-/// The body of an OAuth error answer, e.g. `{"error": "invalid_grant"}`.
-private struct OAuthErrorBody: Decodable {
-    let error: String
 }
 
 private extension String {

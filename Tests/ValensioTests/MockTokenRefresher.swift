@@ -11,7 +11,7 @@ import Valensio
 
 final class MockTokenRefresher: TokenRefresher, @unchecked Sendable {
     private let lock = NSLock()
-    private var results: [Result<Token, any Error>]
+    private var results: [Result<OAuth2Token, any Error>]
     private let delay: TimeInterval
     private let onCall: (@Sendable () -> Void)?
     private var _callCount = 0
@@ -29,17 +29,17 @@ final class MockTokenRefresher: TokenRefresher, @unchecked Sendable {
     }
 
     /// Answers each call with the next of `results`, repeating the last one once they run out.
-    init(results: [Result<Token, any Error>], delay: TimeInterval = 0, onCall: (@Sendable () -> Void)? = nil) {
+    init(results: [Result<OAuth2Token, any Error>], delay: TimeInterval = 0, onCall: (@Sendable () -> Void)? = nil) {
         precondition(!results.isEmpty)
         self.results = results
         self.delay = delay
         self.onCall = onCall
     }
 
-    func getToken(fromRefreshToken token: String) async throws -> Token {
-        let result: Result<Token, any Error> = lock.withLock {
+    func refresh(_ credential: OAuth2Token) async throws -> OAuth2Token {
+        let result: Result<OAuth2Token, any Error> = lock.withLock {
             _callCount += 1
-            _refreshTokens.append(token)
+            _refreshTokens.append(credential.refreshToken ?? "")
             return results.count > 1 ? results.removeFirst() : results[0]
         }
         onCall?()
