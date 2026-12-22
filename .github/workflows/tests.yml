@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: [master]
-  workflow_dispatch:
 
 # Cancel superseded runs for the same PR/branch.
 concurrency:
@@ -15,7 +14,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  testing_job:
     name: swift test (macOS)
     runs-on: macos-latest
     timeout-minutes: 30
@@ -24,7 +23,7 @@ jobs:
 
       # Uses the runner image's default Xcode. Package.swift requires
       # swift-tools-version 6.1 (Xcode 16.3+).
-      - name: Show toolchain
+      - name: Get swift version
         run: swift --version
 
       - name: Cache SwiftPM
@@ -34,8 +33,10 @@ jobs:
           key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved') }}
           restore-keys: spm-${{ runner.os }}-
 
+      # Build both source and test targets.
       - name: Build
         run: swift build --build-tests
 
-      - name: Test
+      # Skip building the test target.
+      - name: Run tests
         run: swift test --skip-build
