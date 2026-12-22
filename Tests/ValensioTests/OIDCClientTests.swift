@@ -34,7 +34,7 @@ struct OIDCClientTests {
 
     private let signedInToken = OIDCToken(
         oauth2: OAuth2Token(accessToken: "access-1", tokenType: "Bearer", refreshToken: "refresh-1"),
-        idToken: "id-token-1"
+        idToken: TestJWT.make(["iss": URL.httpbin.absoluteString, "sub": "user", "aud": MockAuthServer.clientId])
     )
 
     /// Runs the authorization response for `request` without a UI, issuing ID tokens with `nonce`.
@@ -121,6 +121,78 @@ struct OIDCClientTests {
 
         await #expect(throws: OIDCError.malformedIDToken) {
             _ = try await callback(client, server, request, nonce: request.nonce)
+        }
+    }
+
+    /// Signs in with ID token claims changed by `edit`.
+    private func signIn(editingClaims edit: @escaping (inout [String: Any]) -> Void) async throws -> OIDCToken {
+        let server = MockAuthServer()
+        server.editIDTokenClaims = edit
+        let client = makeClient(server)
+        let request = try await client.makeAuthorizationRequest()
+        return try await callback(client, server, request, nonce: request.nonce)
+    }
+
+    @Test
+    func idTokenFromAnotherIssuerIsRejected() async throws {
+        // OIDC Core §3.1.3.7 step 2: exact match
+        await #expect(throws: OIDCError.issuerMismatch) {
+            _ = try await signIn { $0["iss"] = "https://attacker.example" }
+        }
+        await #expect(throws: OIDCError.issuerMismatch) {
+            _ = try await signIn { $0["iss"] = URL.httpbin.absoluteString + "/" }
+        }
+        await #expect(throws: OIDCError.issuerMismatch) {
+            _ = try await signIn { $0["iss"] = nil }
+        }
+    }
+
+    @Test
+    func idTokenForAnotherClientIsRejected() async throws {
+        // OIDC Core §3.1.3.7 step 3
+        await #expect(throws: OIDCError.audienceMismatch) {
+            _ = try await signIn { $0["aud"] = "other-client" }
+        }
+        await #expect(throws: OIDCError.audienceMismatch) {
+            _ = try await signIn { $0["aud"] = ["other-client"] }
+        }
+        await #expect(throws: OIDCError.audienceMismatch) {
+            _ = try await signIn { $0["aud"] = nil }
+        }
+        // Step 5
+        await #expect(throws: OIDCError.audienceMismatch) {
+            _ = try await signIn { $0["aud"] = [MockAuthServer.clientId, "other-client"]; $0["azp"] = "other-client" }
+        }
+    }
+
+    @Test
+    func idTokenWithSeveralAudiencesIsAccepted() async throws {
+        let token = try await signIn { $0["aud"] = ["other-client", MockAuthServer.clientId]; $0["azp"] = MockAuthServer.clientId }
+        #expect(token.accessToken == "access-1")
+    }
+
+    @Test
+    func expiredIDTokenIsRejected() async throws {
+        // OIDC Core §3.1.3.7 step 9
+        await #expect(throws: OIDCError.expiredIDToken) {
+            _ = try await signIn { $0["exp"] = Date().timeIntervalSince1970 - 120 }
+        }
+        await #expect(throws: OIDCError.malformedIDToken) {
+            _ = try await signIn { $0["exp"] = nil }
+        }
+    }
+
+    @Test
+    func idTokenExpiredWithinClockSkewIsAccepted() async throws {
+        let token = try await signIn { $0["exp"] = Date().timeIntervalSince1970 - 30 }
+        #expect(token.accessToken == "access-1")
+    }
+
+    @Test
+    func idTokenWithoutSubjectIsRejected() async throws {
+        // OIDC Core §2: `sub` is required.
+        await #expect(throws: OIDCError.malformedIDToken) {
+            _ = try await signIn { $0["sub"] = nil }
         }
     }
 
@@ -219,6 +291,46 @@ struct OIDCClientTests {
         let token = try await makeClient(server).refresh(signedInToken)
 
         #expect(TestJWT.claims(of: token.idToken)?["jti"] as? String == "id-2")
+    }
+
+    @Test
+    func refreshedIDTokenNeedsNoNonce() async throws {
+        // OIDC Core §12.2
+        let server = MockAuthServer()
+        server.nonce = nil
+        let token = try await makeClient(server).refresh(signedInToken)
+
+        #expect(TestJWT.claims(of: token.idToken)?["nonce"] == nil)
+    }
+
+    @Test
+    func refreshedIDTokenForAnotherUserIsRejected() async throws {
+        // OIDC Core §12.2
+        let server = MockAuthServer()
+        server.editIDTokenClaims = { $0["sub"] = "someone-else" }
+
+        await #expect(throws: OIDCError.subjectMismatch) {
+            _ = try await makeClient(server).refresh(signedInToken)
+        }
+    }
+
+    @Test
+    func refreshedIDTokenIsValidated() async throws {
+        let server = MockAuthServer()
+        server.editIDTokenClaims = { $0["iss"] = "https://attacker.example" }
+        await #expect(throws: OIDCError.issuerMismatch) {
+            _ = try await makeClient(server).refresh(signedInToken)
+        }
+
+        server.editIDTokenClaims = { $0["aud"] = "other-client" }
+        await #expect(throws: OIDCError.audienceMismatch) {
+            _ = try await makeClient(server).refresh(signedInToken)
+        }
+
+        server.editIDTokenClaims = { $0["exp"] = Date().timeIntervalSince1970 - 120 }
+        await #expect(throws: OIDCError.expiredIDToken) {
+            _ = try await makeClient(server).refresh(signedInToken)
+        }
     }
 
     @Test

@@ -71,7 +71,7 @@ public final class OIDCClient: TokenRefresher, @unchecked Sendable {
         let code = try oauth2.authorizationCode(from: callbackURL, for: request.oauth2)
         let response = try await oauth2.exchangeCode(code, for: request.oauth2, as: OIDCTokenResponse.self)
         guard let idToken = response.idToken else { throw OIDCError.missingIDToken }
-        try Self.validateNonce(of: idToken, expected: request.nonce)
+        try await idTokenValidator().validate(idToken, nonce: request.nonce)
         return OIDCToken(oauth2: response.oauth2, idToken: idToken, bearerSource: configuration.bearerSource)
     }
 
@@ -85,18 +85,28 @@ public final class OIDCClient: TokenRefresher, @unchecked Sendable {
         return try await handleCallback(oauth2.present(request.oauth2, using: authenticator), for: request)
     }
 
-    /// OIDC Core §3.1.3.7 step 11. The signature, `iss` and `aud` are not verified.
-    static func validateNonce(of idToken: String, expected: String) throws {
-        guard let claims = JWTPayload.claims(ofJWT: idToken) else { throw OIDCError.malformedIDToken }
-        guard claims["nonce"] as? String == expected else { throw OIDCError.nonceMismatch }
+    /// Checks the ID token against the discovered issuer, falling back to the configured one (OIDC Discovery §3).
+    private func idTokenValidator() async throws -> IDTokenValidator {
+        let metadata = try await metadata()
+        return IDTokenValidator(
+            issuer: (metadata.oauth2.issuer ?? issuer).absoluteString,
+            clientId: configuration.oauth2.clientId,
+            clockSkew: configuration.idTokenClockSkew
+        )
     }
 
     // MARK: Refresh
 
-    /// RFC 6749 §6; OIDC Core §12.2: a missing `id_token` keeps the previous one.
+    /// RFC 6749 §6; OIDC Core §12.2: a missing `id_token` keeps the previous one. A new one is validated like at
+    /// sign-in, without a `nonce`, and must be for the same user.
     public func refresh(_ credential: OIDCToken) async throws -> OIDCToken {
         guard let refreshToken = credential.refreshToken else { throw AuthError.missingRefreshToken }
         let response: OIDCTokenResponse = try await oauth2.refresh(refreshToken: refreshToken)
+        if let idToken = response.idToken {
+            let claims = try await idTokenValidator().validate(idToken, nonce: nil)
+            let previousSubject = JWTPayload.claims(ofJWT: credential.idToken)?["sub"] as? String
+            guard claims["sub"] as? String == previousSubject else { throw OIDCError.subjectMismatch }
+        }
         return OIDCToken(
             oauth2: response.oauth2.keepingRefreshToken(of: credential.oauth2),
             idToken: response.idToken ?? credential.idToken,

@@ -72,6 +72,8 @@ final class MockAuthServer: HttpInterceptor, @unchecked Sendable {
     var refreshIncludesIDToken = true
     /// The `id_token` of the authorization code response.
     var codeExchangeIDToken: IDTokenResponse = .issued
+    /// Changes the claims of every issued ID token.
+    var editIDTokenClaims: (inout [String: Any]) -> Void = { _ in }
 
     enum IDTokenResponse {
         case issued, omitted, malformed
@@ -139,8 +141,15 @@ final class MockAuthServer: HttpInterceptor, @unchecked Sendable {
     }
 
     private func idToken(_ id: String) -> String {
-        var claims: [String: Any] = ["jti": id, "sub": "user", "aud": Self.clientId, "exp": Date().timeIntervalSince1970 + 3600]
+        var claims: [String: Any] = [
+            "jti": id,
+            "iss": URL.httpbin.absoluteString,
+            "sub": "user",
+            "aud": Self.clientId,
+            "exp": Date().timeIntervalSince1970 + 3600
+        ]
         claims["nonce"] = nonce
+        editIDTokenClaims(&claims)
         return TestJWT.make(claims)
     }
 

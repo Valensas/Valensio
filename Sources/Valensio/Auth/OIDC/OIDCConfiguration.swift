@@ -13,15 +13,19 @@ public struct OIDCConfiguration: Sendable {
     public var bearerSource: OIDCToken.BearerSource
     /// OIDC RP-Initiated Logout §2
     public var postLogoutRedirectURI: URL?
+    /// Allowance, in seconds, for clock differences when checking the ID token's `exp`.
+    public var idTokenClockSkew: TimeInterval
 
     public init(
         oauth2: OAuth2Configuration,
         bearerSource: OIDCToken.BearerSource = .accessToken,
-        postLogoutRedirectURI: URL? = nil
+        postLogoutRedirectURI: URL? = nil,
+        idTokenClockSkew: TimeInterval = 60
     ) {
         self.oauth2 = oauth2
         self.bearerSource = bearerSource
         self.postLogoutRedirectURI = postLogoutRedirectURI
+        self.idTokenClockSkew = idTokenClockSkew
     }
 }
 

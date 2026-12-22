@@ -183,17 +183,24 @@ try await oidc.signOut(token: token)            // revokes the refresh token, th
 
 `OIDCClient` also offers `makeAuthorizationRequest()` and `handleCallback(_:for:)`, and works with the interceptors in the same way, using an `OIDCToken` store.
 
-The ID token's `nonce` is checked, but its signature, `iss` and `aud` are not verified.
+#### ID token validation
 
-#### Known gaps
+`OIDCClient` checks the ID token as OIDC Core §3.1.3.7 requires for the authorization code flow, and throws an `OIDCError` when a check fails:
 
-ID token validation (OIDC Core §3.1.3.7) is incomplete. These checks are not implemented, so there are no tests for them yet:
+| Claim | Check | Error |
+|---|---|---|
+| `iss` | Exactly equals the discovered issuer (step 2) | `issuerMismatch` |
+| `aud`, `azp` | `aud` contains the client ID; `azp`, when present, is the client ID (steps 3–5) | `audienceMismatch` |
+| `exp` | Not expired, allowing `idTokenClockSkew` (default 60 seconds) (step 9) | `expiredIDToken` |
+| `nonce` | Equals the nonce sent in the authentication request (step 11) | `nonceMismatch` |
+| `sub` | Present (§2) | `malformedIDToken` |
 
-- **Signature:** verify against the provider's keys from `jwks_uri` (step 6).
-- **`iss`:** must equal the discovered issuer (step 2).
-- **`aud` and `azp`:** must contain the client ID; `azp` must be the client ID when there are several audiences (steps 3–5).
-- **`exp` and `iat`:** the token must not be expired, with a clock-skew allowance (steps 9–10).
-- **`at_hash`:** must match the access token, when present (§3.1.3.8).
+On refresh, a new ID token gets the same checks except `nonce`, and its `sub` must equal the previous token's (§12.2, `subjectMismatch`). When the refresh response has no ID token, the previous one is kept.
+
+#### Not checked
+
+- **Signature** (step 6) and **`at_hash`** (§3.1.3.8): the ID token comes straight from the token endpoint over TLS, and for the code flow the spec lets the client rely on TLS server validation instead. Add them if ID tokens ever reach the app another way.
+- **`iat`** (step 10): the spec leaves rejecting old tokens to the client; `exp` already bounds the token's lifetime.
 
 The OAuth 2.0 steps that `OIDCClient` delegates to `OAuth2Client` are tested in `OAuth2ClientTests` and not repeated in `OIDCClientTests`.
 
@@ -241,7 +248,7 @@ swift test
 
 ## Technical debt
 
-Items to revisit. For the missing ID token checks, see [Known gaps](#known-gaps).
+Items to revisit. For the ID token checks that are skipped on purpose, see [Not checked](#not-checked).
 
 ### Deprecated `WebAuthenticationSession` API
 
