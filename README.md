@@ -21,8 +21,8 @@ Valensio provides a small, composable API with a request pipeline, interceptors,
 ## Requirements
 
 - iOS 15+, macOS 13+, watchOS 9+, tvOS 15+, visionOS 1+, and DriverKit 19+
-- Swift 6.1 or later
-- Supports both Swift 5 and Swift 6 language modes.
+- Swift 6.1 or later (Xcode 16.3+)
+- Can be used from apps and modules in either Swift 5 or Swift 6 language mode.
 
 ## Installation
 
