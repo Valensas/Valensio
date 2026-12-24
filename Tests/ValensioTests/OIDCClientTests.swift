@@ -263,7 +263,7 @@ struct OIDCClientTests {
         let request = try await client.makeAuthorizationRequest()
         let token = try await callback(client, server, request, nonce: request.nonce)
 
-        let interceptor = BearerTokenInterceptor(tokenStore: OIDCTokenStore(token: token))
+        let interceptor = BearerTokenInterceptor(tokenStore: SingleTokenStore(token))
         let httpRequest = HttpRequest(urlRequest: URLRequest(url: URL.httpbin), body: nil)
         _ = try await interceptor.intercept(request: httpRequest) { request in
             #expect(request.urlRequest.value(forHTTPHeaderField: "Authorization") == "Bearer \(token.idToken)")
@@ -423,13 +423,5 @@ struct OIDCClientTests {
         let stored = #"{"accessToken":"a","tokenType":"Bearer","idToken":"id"}"#
         let legacy = try JSONDecoder().decode(OIDCToken.self, from: Data(stored.utf8))
         #expect(legacy.bearerSource == .accessToken)
-    }
-}
-
-private final class OIDCTokenStore: TokenStore {
-    var token: OIDCToken?
-
-    init(token: OIDCToken?) {
-        self.token = token
     }
 }

@@ -13,7 +13,7 @@ class RefreshTokenInterceptorTests {
     @Test
     func doesNotDoAnythingOnSuccess() async throws {
         let refresher = MockTokenRefresher()
-        let tokenStore = MockTokenStore()
+        let tokenStore = makeTokenStore()
 
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: tokenStore)
 
@@ -21,33 +21,33 @@ class RefreshTokenInterceptorTests {
         let _ = try await interceptor.intercept(request: request) { request in
             return HttpResponse(urlResponse: URLResponse(), data: Data())
         }
-        #expect(!refresher.called)
+        #expect(await refresher.called == false)
     }
 
     @Test
     func refreshesTokenAndRetriesOnUnauthorized() async throws {
         let refresher = MockTokenRefresher()
-        let tokenStore = MockTokenStore()
+        let tokenStore = makeTokenStore()
 
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: tokenStore)
 
         let request = HttpRequest(urlRequest: URLRequest(url: URL.httpbin), body: nil)
         let _ = try await interceptor.intercept(request: request) { request in
-            if refresher.called {
+            if await refresher.called {
                 return HttpResponse(urlResponse: URLResponse(), data: Data())
             } else {
                 throw HttpStatusError(status: 401, data: Data())
             }
         }
 
-        #expect(refresher.called)
-        #expect(tokenStore.token == MockTokenStore.newToken)
+        #expect(await refresher.called)
+        #expect(await tokenStore.token == MockTokens.newToken)
     }
 
     @Test
     func signsOutOnFailedRefresh() async throws {
         let refresher = MockTokenRefresher(error: true)
-        let tokenStore = MockTokenStore()
+        let tokenStore = makeTokenStore()
 
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: tokenStore)
 
@@ -64,14 +64,14 @@ class RefreshTokenInterceptorTests {
         }
 
         #expect(chainCalled == 1)
-        #expect(refresher.called)
-        #expect(tokenStore.token == nil)
+        #expect(await refresher.called)
+        #expect(await tokenStore.token == nil)
     }
 
     @Test
     func signsOutAfterSuccessfulRefreshAndUnauthorized() async throws {
         let refresher = MockTokenRefresher()
-        let tokenStore = MockTokenStore()
+        let tokenStore = makeTokenStore()
 
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: tokenStore)
 
@@ -85,7 +85,7 @@ class RefreshTokenInterceptorTests {
         }
 
         #expect(chainCalled == 2)
-        #expect(refresher.called)
-        #expect(tokenStore.token == nil)
+        #expect(await refresher.called)
+        #expect(await tokenStore.token == nil)
     }
 }

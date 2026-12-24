@@ -9,16 +9,15 @@
 import Foundation
 import Valensio
 
-final class MockTokenStore: TokenStore, @unchecked Sendable {
+/// The three credentials the interceptor tests move between a store.
+enum MockTokens {
     static let oldToken = OAuth2Token(accessToken: "old-token", tokenType: "Bearer", refreshToken: "old-refresh")
     static let newToken = OAuth2Token(accessToken: "new-token", tokenType: "Bearer", refreshToken: "new-refresh")
     static let loginToken = OAuth2Token(accessToken: "login-token", tokenType: "Bearer", refreshToken: "login-refresh")
+}
 
-    private let lock = NSLock()
-    private var _token: OAuth2Token? = oldToken
-
-    var token: OAuth2Token? {
-        get { lock.withLock { _token } }
-        set { lock.withLock { _token = newValue } }
-    }
+/// A `SingleTokenStore` starting with `token`, defaulting to `MockTokens.oldToken` so the tests read as they did with
+/// the old `MockTokenStore()`.
+func makeTokenStore(_ token: OAuth2Token? = MockTokens.oldToken) -> SingleTokenStore<OAuth2Token> {
+    SingleTokenStore(token)
 }
