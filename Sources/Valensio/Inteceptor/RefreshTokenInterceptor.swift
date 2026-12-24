@@ -14,9 +14,39 @@ public protocol TokenRefresher<Credential>: Sendable {
     func refresh(_ credential: Credential) async throws -> Credential
 }
 
-public protocol TokenStore<Credential> {
+/// Where the interceptors read and write the credential. A class, so every interceptor given the same store sees the
+/// same credential.
+public protocol TokenStore<Credential>: AnyObject {
     associatedtype Credential: BearerCredential
+    /// The credential requests are sent with.
     var token: Credential? { get set }
+
+    /// Stores `refreshed`, the credential ``RefreshTokenInterceptor`` got by refreshing `stale`.
+    ///
+    /// The default implementation stores it only while ``token`` is still `stale`: a credential stored in the meantime
+    /// (e.g. a new login) wins over the refresh. A store holding several sessions can store it under `stale`'s session
+    /// instead: refresh tokens are single use, so a refresh result that isn't stored leaves its session unable to
+    /// refresh again.
+    func replace(_ stale: Credential, with refreshed: Credential)
+
+    /// Ends the session of `credential`, whose refresh was refused (see ``SignOutPolicy``) or whose refreshed token was
+    /// rejected too (see ``RefreshTokenConfiguration/signOutOnUnauthorizedAfterRefresh``).
+    ///
+    /// The default implementation sets ``token`` to `nil` only while it is still `credential`, so a session stored in
+    /// the meantime isn't ended. A store holding several sessions can end `credential`'s session only.
+    func remove(_ credential: Credential)
+}
+
+extension TokenStore {
+    public func replace(_ stale: Credential, with refreshed: Credential) {
+        guard token?.bearerToken == stale.bearerToken else { return }
+        token = refreshed
+    }
+
+    public func remove(_ credential: Credential) {
+        guard token?.bearerToken == credential.bearerToken else { return }
+        token = nil
+    }
 }
 
 /// Refreshes the token when a request fails with a status the ``RefreshTrigger`` accepts (any `401` by default), then
@@ -26,6 +56,9 @@ public protocol TokenStore<Credential> {
 /// a token another request has already replaced is retried with the current token instead of refreshing again. A
 /// session stored while a refresh runs (e.g. the user logs in again) is kept over the refresh's result.
 ///
+/// With a ``RefreshTokenConfiguration/proactiveRefresh`` policy, a token about to expire is also refreshed before the
+/// request is sent, through the same shared refresh.
+///
 /// What happens when the refresh fails, or the retried request is still unauthorized, is set by
 /// ``RefreshTokenConfiguration``; its defaults sign the user out in both cases.
 public class RefreshTokenInterceptor<Refresher: TokenRefresher, Store: TokenStore>: HttpInterceptor
@@ -33,7 +66,7 @@ where Refresher.Credential == Store.Credential {
     public typealias Configuration = RefreshTokenConfiguration
 
     public let tokenRefresher: Refresher
-    public var tokenStore: Store
+    public let tokenStore: Store
     public let configuration: Configuration
 
     private let coordinator = RefreshCoordinator<Refresher>()
@@ -49,6 +82,10 @@ where Refresher.Credential == Store.Credential {
         request: HttpRequest,
         chain: (HttpRequest) async throws -> HttpResponse
     ) async throws -> HttpResponse {
+        if let proactiveRefresh = configuration.proactiveRefresh {
+            try await refreshBeforeSending(proactiveRefresh)
+        }
+
         guard let sentCredential = tokenStore.token, sentCredential.refreshToken != nil else {
             return try await chain(request)
         }
@@ -60,32 +97,65 @@ where Refresher.Credential == Store.Credential {
                 throw error
             }
             logger.info("Received status \(error.status), will try to refresh token")
-            return try await refreshTokenAndRetry(
-                staleBearer: sentCredential.bearerToken,
-                request: request,
-                chain: chain
-            )
+            return try await refreshTokenAndRetry(sentCredential: sentCredential, request: request, chain: chain)
+        }
+    }
+
+    /// Refreshes the stored credential first if `policy` says it is about to expire.
+    ///
+    /// When the refresh fails and the ``SignOutPolicy`` keeps the session (e.g. no connection), the request is sent
+    /// with the token as it is: if the server rejects it, the refresh is tried again. When the policy ends the session,
+    /// the request is sent with whatever credential the store holds next, checked the same way. A store holding a
+    /// single session holds none, and ``AuthError/signedOut`` is thrown.
+    private func refreshBeforeSending(_ policy: ProactiveRefreshPolicy) async throws {
+        var signedOut: Set<String> = []
+        while let credential = tokenStore.token,
+            credential.refreshToken != nil,
+            !signedOut.contains(credential.bearerToken),
+            policy.needsRefresh(credential)
+        {
+            logger.info("Token is about to expire, refreshing it before sending the request")
+            do {
+                try await refresh(credential)
+                return
+            } catch {
+                guard configuration.signOutPolicy.shouldSignOut(error) else {
+                    logger.warning("Error refreshing token before sending, sending it as it is: \(error)")
+                    return
+                }
+                logger.warning("Error refreshing token before sending, signing out: \(error)")
+                tokenStore.remove(credential)
+                signedOut.insert(credential.bearerToken)
+            }
+        }
+        if !signedOut.isEmpty, tokenStore.token == nil {
+            throw AuthError.signedOut
         }
     }
 
     private func refreshTokenAndRetry(
-        staleBearer: String,
+        sentCredential: Store.Credential,
         request: HttpRequest,
         chain: (HttpRequest) async throws -> HttpResponse
     ) async throws -> HttpResponse {
-        do {
-            try await refreshToken(replacing: staleBearer)
-        } catch {
-            guard configuration.signOutPolicy.shouldSignOut(error) else {
-                logger.warning("Error refreshing token, keeping the session: \(error)")
-                throw error
+        if let current = tokenStore.token, current.bearerToken == sentCredential.bearerToken {
+            do {
+                try await refresh(current)
+            } catch {
+                guard configuration.signOutPolicy.shouldSignOut(error) else {
+                    logger.warning("Error refreshing token, keeping the session: \(error)")
+                    throw error
+                }
+                logger.warning("Error refreshing token, signing out user: \(error)")
+                tokenStore.remove(current)
+                throw AuthError.signedOut
             }
-            logger.warning("Error refreshing token, signing out user: \(error)")
-            signOut(ifStillUsing: staleBearer)
-            throw AuthError.signedOut
+        } else {
+            // Someone refreshed (or logged in) since the request was sent.
+            logger.info("Token was already replaced, retrying with the current one")
         }
 
-        let retriedBearer = tokenStore.token?.bearerToken
+        let retriedCredential = tokenStore.token
         do {
             return try await chain(request)
         } catch let error as HttpStatusError
@@ -93,51 +163,37 @@ where Refresher.Credential == Store.Credential {
             // Still getting 401 after refreshing the token.
             // There is nothing more we can do, log the user out.
             logger.info("Received status 401 after refreshing token, signing out user")
-            if let retriedBearer {
-                signOut(ifStillUsing: retriedBearer)
+            if let retriedCredential {
+                tokenStore.remove(retriedCredential)
             }
             throw AuthError.signedOut
         }
     }
 
-    /// Replaces the credential whose bearer token is `staleBearer` with a refreshed one. Does nothing when the store
-    /// already holds another credential: someone refreshed (or logged in) since the request was sent.
-    private func refreshToken(replacing staleBearer: String) async throws {
-        guard let current = tokenStore.token, current.bearerToken == staleBearer else {
-            logger.info("Token was already replaced, retrying with the current one")
-            return
-        }
-        guard let refreshToken = current.refreshToken else {
+    /// Refreshes `credential` through the shared ``RefreshCoordinator`` and hands the result to the store (see
+    /// ``TokenStore/replace(_:with:)``). Requests sharing this refresh all get here: the first one stores it, the
+    /// others find it stored.
+    private func refresh(_ credential: Store.Credential) async throws {
+        guard let refreshToken = credential.refreshToken else {
             throw AuthError.missingRefreshToken
         }
 
         let refreshed = try await coordinator.refresh(
-            credential: current,
+            credential: credential,
             refreshToken: refreshToken,
             refresher: tokenRefresher,
             retryPolicy: configuration.retryPolicy
         )
-
-        // Requests sharing this refresh all get here: the first one stores it, the others find it stored. A
-        // credential stored in the meantime by anyone else (e.g. a new login) wins over the refresh.
-        if tokenStore.token?.bearerToken == staleBearer {
-            tokenStore.token = refreshed
-            logger.info("Successfully refreshed token")
-        }
-    }
-
-    /// Signs out unless the store holds another credential by now, so a session stored meanwhile isn't ended.
-    private func signOut(ifStillUsing bearer: String) {
-        guard tokenStore.token?.bearerToken == bearer else { return }
-        tokenStore.token = nil
+        tokenStore.replace(credential, with: refreshed)
+        logger.info("Successfully refreshed token")
     }
 }
 
 // MARK: - Configuration
 
 /// How a ``RefreshTokenInterceptor`` decides when to refresh, when to give up the session and whether to retry the
-/// refresh. The defaults refresh on any `401`, sign out on any refresh error or on a `401` after the refresh, and
-/// never retry the refresh.
+/// refresh. The defaults refresh on any `401`, sign out on any refresh error or on a `401` after the refresh, never
+/// retry the refresh, and never refresh before sending.
 public struct RefreshTokenConfiguration: Sendable {
     /// Which failed responses trigger a refresh.
     public var refreshTrigger: RefreshTrigger
@@ -148,17 +204,21 @@ public struct RefreshTokenConfiguration: Sendable {
     public var signOutOnUnauthorizedAfterRefresh: Bool
     /// How to retry a failed refresh call, or `nil` to not retry it.
     public var retryPolicy: RetryPolicy?
+    /// When to refresh the token before sending a request, or `nil` to refresh only after a failed response.
+    public var proactiveRefresh: ProactiveRefreshPolicy?
 
     public init(
         refreshTrigger: RefreshTrigger = .anyUnauthorized,
         signOutPolicy: SignOutPolicy = .always,
         signOutOnUnauthorizedAfterRefresh: Bool = true,
-        retryPolicy: RetryPolicy? = nil
+        retryPolicy: RetryPolicy? = nil,
+        proactiveRefresh: ProactiveRefreshPolicy? = nil
     ) {
         self.refreshTrigger = refreshTrigger
         self.signOutPolicy = signOutPolicy
         self.signOutOnUnauthorizedAfterRefresh = signOutOnUnauthorizedAfterRefresh
         self.retryPolicy = retryPolicy
+        self.proactiveRefresh = proactiveRefresh
     }
 }
 
@@ -237,6 +297,48 @@ public struct RetryPolicy: Sendable {
 
     func delay(beforeRetry attempt: Int) -> TimeInterval {
         initialDelay * pow(2, Double(attempt))
+    }
+}
+
+/// Decides whether a stored credential is refreshed before a request is sent with it, so a token about to expire
+/// doesn't cost a rejected request first. A credential without a refresh token is never refreshed.
+public struct ProactiveRefreshPolicy: Sendable {
+    private let predicate: @Sendable (any BearerCredential) -> Bool
+
+    public init(_ predicate: @escaping @Sendable (any BearerCredential) -> Bool) {
+        self.predicate = predicate
+    }
+
+    public func needsRefresh(_ credential: any BearerCredential) -> Bool {
+        predicate(credential)
+    }
+
+    /// When an ``ExpiringCredential``'s `expiresAt` is less than `leeway` seconds away. Never for a credential without
+    /// `expiresAt`. Counted on the device's clock only, so the device's clock being off from the server's doesn't
+    /// matter; `leeway` covers the time the request takes to reach the server.
+    public static func expiresAt(leeway: TimeInterval = 30) -> ProactiveRefreshPolicy {
+        ProactiveRefreshPolicy { credential in
+            guard let expiresAt = (credential as? any ExpiringCredential)?.expiresAt else { return false }
+            return Date() >= expiresAt.addingTimeInterval(-leeway)
+        }
+    }
+
+    /// When the bearer token's `exp` claim (see ``TokenExpiry``) is less than `leeway` seconds away. Never for a token
+    /// without a readable `exp`. Compares the server's `exp` with the device's clock, so a device clock that is off
+    /// refreshes too early or too late; prefer ``expiresAt(leeway:)`` when the token's lifetime is known.
+    public static func tokenClaims(format: TokenFormat, leeway: TimeInterval = 30) -> ProactiveRefreshPolicy {
+        ProactiveRefreshPolicy { credential in
+            guard let expiresAt = TokenExpiry.expirationDate(of: credential.bearerToken, format: format) else {
+                return false
+            }
+            return Date() >= expiresAt.addingTimeInterval(-leeway)
+        }
+    }
+
+    public static func custom(
+        _ predicate: @escaping @Sendable (any BearerCredential) -> Bool
+    ) -> ProactiveRefreshPolicy {
+        ProactiveRefreshPolicy(predicate)
     }
 }
 

@@ -11,6 +11,11 @@ import Foundation
 
 struct TokenExpiryTests {
 
+    /// Builds a minimal JWT (`header.payload.signature`) expiring at `exp`.
+    static func makeJWT(exp: Date) -> String {
+        TokenExpiryTests().makeJWT(exp: exp.timeIntervalSince1970)
+    }
+
     /// Builds a minimal JWT (`header.payload.signature`) carrying the given `exp` claim.
     private func makeJWT(exp: TimeInterval) -> String {
         func segment(_ object: [String: Any]) -> String {
@@ -53,5 +58,18 @@ struct TokenExpiryTests {
     @Test
     func wrongPasetoHeaderIsTreatedAsExpired() {
         #expect(TokenExpiry.isExpired("v2.local.abc", format: .pasetoV4Public))
+    }
+
+    @Test
+    func expirationDateIsTheExpClaim() throws {
+        let exp = Date(timeIntervalSince1970: 1_900_000_000)
+        let date = try #require(TokenExpiry.expirationDate(of: makeJWT(exp: exp.timeIntervalSince1970), format: .jwt))
+        #expect(date == exp)
+    }
+
+    @Test
+    func unreadableTokenHasNoExpirationDate() {
+        #expect(TokenExpiry.expirationDate(of: "not-a-token", format: .jwt) == nil)
+        #expect(TokenExpiry.expirationDate(of: "v2.local.abc", format: .pasetoV4Public) == nil)
     }
 }

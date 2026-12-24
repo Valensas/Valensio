@@ -426,6 +426,10 @@ struct OIDCClientTests {
     }
 }
 
-private struct OIDCTokenStore: TokenStore {
+private final class OIDCTokenStore: TokenStore {
     var token: OIDCToken?
+
+    init(token: OIDCToken?) {
+        self.token = token
+    }
 }

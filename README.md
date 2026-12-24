@@ -11,7 +11,7 @@ Valensio provides a small, composable API with a request pipeline, interceptors,
 - **Interceptors** — A composable `HttpInterceptor` chain for cross-cutting concerns, including:
   - `BasicAuthInterceptor` — Adds HTTP Basic authentication.
   - `BearerTokenInterceptor` — Attaches bearer tokens from a token store.
-  - `RefreshTokenInterceptor` — Automatically refreshes expired tokens on `401` responses and retries the request, signing out on failure. Requests failing together share one refresh, and a refresh token is never sent twice. When to refresh, when to sign out and whether to retry the refresh are configurable (see [Token refresh](#token-refresh)).
+  - `RefreshTokenInterceptor` — Automatically refreshes expired tokens on `401` responses and retries the request, signing out on failure. Requests failing together share one refresh, and a refresh token is never sent twice. When to refresh, when to sign out and whether to retry the refresh are configurable, and a token about to expire can be refreshed before the request is sent (see [Token refresh](#token-refresh)).
 - **OAuth 2.0** — `OAuth2Client`: authorization code grant with PKCE and `state`, refresh, revocation, public or confidential clients, and authorization server metadata discovery.
 - **OIDC** — `OIDCClient`, built on `OAuth2Client`: discovery, `openid` scope, `nonce`, ID token, and RP-initiated logout. Sign-in uses `WebAuthenticationSession`.
 - **Token expiry** — `TokenExpiry` inspects the `exp` claim of PASETO/JWT tokens.
@@ -225,7 +225,28 @@ let interceptors: [any HttpInterceptor] = [
 ]
 ```
 
-When the sign-out policy keeps the session, the refresh error (for example a `URLError`) is rethrown to the caller. Share one `RefreshTokenInterceptor` instance between all clients that use the same tokens, so they also share its refresh. `HttpStatusError.headers` gives access to the response headers.
+When the sign-out policy keeps the session, the refresh error (for example a `URLError`) is rethrown to the caller. Share one `RefreshTokenInterceptor` instance between all clients that use the same tokens, so they also share its refresh. `TokenStore` is class-only: pass the same store instance to `RefreshTokenInterceptor` and `BearerTokenInterceptor`, so a refreshed token is the one sent. `HttpStatusError.headers` gives access to the response headers.
+
+#### Refreshing before expiry
+
+By default a token is refreshed only after the server rejects it, so an expired token costs one failed request. Set `proactiveRefresh` to refresh a token about to expire before the request is sent. It goes through the same shared refresh as a `401`.
+
+```swift
+configuration: .init(
+    signOutPolicy: .onInvalidGrant,
+    proactiveRefresh: .expiresAt(leeway: 30) // refresh when the token expires within 30s
+)
+```
+
+- `.expiresAt(leeway:)` reads `expiresAt` from a credential conforming to `ExpiringCredential`. Set it to the time the token was received plus `expires_in`: it is counted on the device's clock only, so the device's clock being off from the server's doesn't matter. This is the recommended policy.
+- `.tokenClaims(format:leeway:)` reads the token's `exp` claim (PASETO `v4.public` or JWT). It compares the server's time with the device's clock, so a wrong device clock refreshes too early or too late.
+- `.custom { credential in … }` decides itself.
+
+A credential whose expiry is unknown, or that has no refresh token, is sent as it is. If the refresh fails and the sign-out policy keeps the session (for example no connection), the request is sent with the current token, and a `401` tries the refresh again. If the sign-out policy ends the session, the request is sent with the credential the store holds next, or fails with `AuthError.signedOut` when there is none.
+
+#### Stores holding several sessions
+
+The interceptor hands a refresh's result to `TokenStore.replace(_:with:)` and ends a session through `TokenStore.remove(_:)`, both with the credential concerned. Their default implementations act only while `token` is still that credential, so a credential stored meanwhile (for example a new login) wins. A store that holds several sessions (for example a logged-in token and a weaker one used before login, sending the strongest) can implement them to update or end that credential's own session. Refresh tokens are single use, so dropping a refresh's result would leave its session unable to refresh again.
 
 ## Testing
 
