@@ -8,12 +8,6 @@
 import OSLog
 import Foundation
 
-public protocol TokenRefresher<Credential>: Sendable {
-    associatedtype Credential: BearerCredential
-    /// Returns a new credential for `credential` using its refresh token (RFC 6749 §6).
-    func refresh(_ credential: Credential) async throws -> Credential
-}
-
 /// Refreshes the token when a request fails with a status the ``RefreshTrigger`` accepts (any `401` by default), then
 /// sends the request once more.
 ///
