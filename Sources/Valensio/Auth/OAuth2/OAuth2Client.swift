@@ -87,6 +87,9 @@ public final class OAuth2Client: TokenRefresher, @unchecked Sendable {
             parameters["code_challenge"] = pkce.codeChallenge
             parameters["code_challenge_method"] = PKCE.method
         }
+        if let dpop = configuration.dpop, dpop.bindsAuthorizationCode {
+            parameters["dpop_jkt"] = try await dpop.proofFactory.publicJWK().thumbprint // RFC 9449 §10
+        }
 
         components.queryItems = (components.queryItems ?? []) + parameters
             .sorted { $0.key < $1.key }
@@ -182,6 +185,9 @@ public final class OAuth2Client: TokenRefresher, @unchecked Sendable {
 
     /// Sends a token request with client authentication (RFC 6749 §2.3) and decodes the response (§5.1). An error
     /// response (§5.2) is thrown as ``HttpStatusError``; read it with ``OAuth2ErrorResponse/init(_:)``.
+    ///
+    /// With ``DPoPOptions/requiresBoundTokens``, a response whose `token_type` isn't `DPoP` throws
+    /// ``DPoPError/tokenNotBound(tokenType:)`` (RFC 9449 §5).
     public func requestToken<Token: Decodable>(
         parameters: [String: String],
         as type: Token.Type = Token.self
@@ -190,7 +196,16 @@ public final class OAuth2Client: TokenRefresher, @unchecked Sendable {
         var body = parameters
         var headers: [String: String] = [:]
         configuration.clientAuthentication.apply(clientId: configuration.clientId, body: &body, headers: &headers)
-        return try await client.request(method: .post, url: metadata.tokenEndpoint, body: body, headers: headers)
+        let response: TokenResponse<Token> = try await client.request(
+            method: .post,
+            url: metadata.tokenEndpoint,
+            body: body,
+            headers: headers
+        )
+        if let dpop = configuration.dpop, dpop.requiresBoundTokens {
+            try DPoPError.requireBoundToken(tokenType: response.tokenType)
+        }
+        return response.token
     }
 
     // MARK: Revocation
@@ -205,6 +220,21 @@ public final class OAuth2Client: TokenRefresher, @unchecked Sendable {
         var headers: [String: String] = [:]
         configuration.clientAuthentication.apply(clientId: configuration.clientId, body: &body, headers: &headers)
         try await client.request(method: .post, url: endpoint, body: body, headers: headers)
+    }
+}
+
+/// A token response decoded as `Token`, with its `token_type` read too, whatever `Token` keeps of it.
+private struct TokenResponse<Token: Decodable>: Decodable {
+    let token: Token
+    let tokenType: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case tokenType // `token_type`, with `.convertFromSnakeCase`
+    }
+
+    init(from decoder: any Decoder) throws {
+        token = try Token(from: decoder)
+        tokenType = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .tokenType)
     }
 }
 
