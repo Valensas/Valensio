@@ -7,6 +7,7 @@
 
 import CryptoKit
 import Foundation
+import Security
 import Testing
 @testable import Valensio
 
@@ -203,7 +204,9 @@ struct DPoPKeyStoreTests {
         #expect(try storage.load() == key.persisted)
     }
 
-    @Test
+    /// A Swift package's test bundle runs without a host app on the iOS simulator, so it can't reach the Keychain
+    /// (`errSecMissingEntitlement`); the storage is only checked where it can.
+    @Test(.enabled(if: keychainIsReachable(), "The Keychain needs an entitled host app here"))
     func keychainStorageRoundTrips() throws {
         let storage = KeychainDPoPKeyStorage(service: "valensio-tests-\(UUID().uuidString)")
         defer { try? storage.delete() }
@@ -216,6 +219,20 @@ struct DPoPKeyStoreTests {
         try storage.delete()
         #expect(try storage.load() == nil)
     }
+}
+
+/// Whether this process can write to the Keychain: adds and deletes a probe item.
+private func keychainIsReachable() -> Bool {
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "valensio-tests-probe-\(UUID().uuidString)",
+        kSecAttrAccount as String: "probe",
+    ]
+    var item = query
+    item[kSecValueData as String] = Data("probe".utf8)
+    guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { return false }
+    SecItemDelete(query as CFDictionary)
+    return true
 }
 
 // MARK: - Nonces
