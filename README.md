@@ -12,6 +12,7 @@ Valensio provides a small, composable API with a request pipeline, interceptors,
   - `BasicAuthInterceptor` — Adds HTTP Basic authentication.
   - `BearerTokenInterceptor` — Attaches bearer tokens from a token store.
   - `RefreshTokenInterceptor` — Automatically refreshes expired tokens on `401` responses and retries the request, signing out on failure. Requests failing together share one refresh, and a refresh token is never sent twice. When to refresh, when to sign out and whether to retry the refresh are configurable, and a token about to expire can be refreshed before the request is sent (see [Token refresh](#token-refresh)).
+  - `SingleTokenStore` — An in-memory `TokenStore` holding one credential, shared between the bearer and refresh interceptors.
 - **OAuth 2.0** — `OAuth2Client`: authorization code grant with PKCE and `state`, refresh, revocation, public or confidential clients, and authorization server metadata discovery.
 - **OIDC** — `OIDCClient`, built on `OAuth2Client`: discovery, `openid` scope, `nonce`, ID token, and RP-initiated logout. Sign-in uses `WebAuthenticationSession`.
 - **Token expiry** — `TokenExpiry` inspects the `exp` claim of PASETO/JWT tokens.
@@ -20,8 +21,8 @@ Valensio provides a small, composable API with a request pipeline, interceptors,
 ## Requirements
 
 - iOS 15+, macOS 13+, watchOS 9+, tvOS 15+, visionOS 1+, and DriverKit 19+
-- Swift 6.1 or later
-- Supports both Swift 5 and Swift 6 language modes.
+- Swift 6.1 or later (Xcode 16.3+)
+- Can be used from apps and modules in either Swift 5 or Swift 6 language mode.
 
 ## Installation
 
@@ -112,13 +113,13 @@ let oauth2 = OAuth2Client(
 
 struct SignInButton: View {
     @Environment(\.webAuthenticationSession) private var webAuthenticationSession
-    let store: OAuth2TokenStore
+    let store: SingleTokenStore<OAuth2Token>
 
     var body: some View {
         Button("Sign in") {
             Task {
                 // Opens the authorization page, checks `state`, and exchanges the code with the PKCE verifier.
-                store.token = try await oauth2.authorize(using: webAuthenticationSession)
+                await store.set(try await oauth2.authorize(using: webAuthenticationSession))
             }
         }
     }
@@ -133,14 +134,10 @@ let request = try await oauth2.makeAuthorizationRequest()
 let token = try await oauth2.handleCallback(redirectURL, for: request)
 ```
 
-Call your API with the token, refreshing it automatically on `401`. The token store must be a class, so both interceptors see the same token:
+Call your API with the token, refreshing it automatically on `401`. `SingleTokenStore` keeps one credential in memory; pass the same store instance to both interceptors, so the refreshed token is the one sent:
 
 ```swift
-final class OAuth2TokenStore: TokenStore {
-    var token: OAuth2Token?                       // persist it, e.g. in the Keychain
-}
-
-let store = OAuth2TokenStore()
+let store = SingleTokenStore<OAuth2Token>()
 let api = UrlHttpClient(
     baseUrl: URL(string: "https://api.example.com")!,
     decoder: JSONDecoder(),
@@ -152,13 +149,34 @@ let api = UrlHttpClient(
 )
 ```
 
+To persist the credential, implement `TokenStore` yourself. Stores are `Sendable` and async, so they are typically actors:
+
+```swift
+actor KeychainTokenStore: TokenStore {
+    var token: OAuth2Token? { /* read the Keychain */ }
+    func set(_ token: OAuth2Token?) { /* write the Keychain */ }
+
+    func replace(_ stale: OAuth2Token, with refreshed: OAuth2Token) {
+        guard token?.bearerToken == stale.bearerToken else { return } // a credential stored meanwhile wins
+        set(refreshed)
+    }
+    func remove(_ credential: OAuth2Token) {
+        guard token?.bearerToken == credential.bearerToken else { return }
+        set(nil)
+    }
+}
+```
+
+> [!IMPORTANT]
+> Keep `replace` and `remove` free of `await` (Keychain calls are synchronous), so each check-and-write is one step. An `await` in between is a suspension point where a login or logout could run in the gap and be overwritten.
+
 On sign-out, revoke the refresh token (this needs a `revocation_endpoint`) and clear the store:
 
 ```swift
-if let refreshToken = store.token?.refreshToken {
+if let refreshToken = await store.token?.refreshToken {
     try await oauth2.revoke(refreshToken, hint: .refreshToken)
 }
-store.token = nil
+await store.set(nil)
 ```
 
 #### OIDCClient
@@ -209,7 +227,7 @@ The OAuth 2.0 steps that `OIDCClient` delegates to `OAuth2Client` are tested in 
 `RefreshTokenInterceptor` takes a `RefreshTokenConfiguration`. Every option defaults to the original behaviour: refresh on any `401`, sign out on any refresh error or on a `401` after the refresh, and no retry.
 
 ```swift
-let store = MyTokenStore()
+let store = SingleTokenStore<MyCredential>()
 let interceptors: [any HttpInterceptor] = [
     RefreshTokenInterceptor(
         refresher: MyTokenRefresher(),
@@ -225,7 +243,7 @@ let interceptors: [any HttpInterceptor] = [
 ]
 ```
 
-When the sign-out policy keeps the session, the refresh error (for example a `URLError`) is rethrown to the caller. Share one `RefreshTokenInterceptor` instance between all clients that use the same tokens, so they also share its refresh. `TokenStore` is class-only: pass the same store instance to `RefreshTokenInterceptor` and `BearerTokenInterceptor`, so a refreshed token is the one sent. `HttpStatusError.headers` gives access to the response headers.
+When the sign-out policy keeps the session, the refresh error (for example a `URLError`) is rethrown to the caller. Share one `RefreshTokenInterceptor` instance between all clients that use the same tokens, so they also share its refresh. `TokenStore` is `Sendable` and async, typically an actor such as `SingleTokenStore`: pass the same store instance to `RefreshTokenInterceptor` and `BearerTokenInterceptor`, so a refreshed token is the one sent. `HttpStatusError.headers` gives access to the response headers.
 
 #### Refreshing before expiry
 
@@ -246,7 +264,7 @@ A credential whose expiry is unknown, or that has no refresh token, is sent as i
 
 #### Stores holding several sessions
 
-The interceptor hands a refresh's result to `TokenStore.replace(_:with:)` and ends a session through `TokenStore.remove(_:)`, both with the credential concerned. Their default implementations act only while `token` is still that credential, so a credential stored meanwhile (for example a new login) wins. A store that holds several sessions (for example a logged-in token and a weaker one used before login, sending the strongest) can implement them to update or end that credential's own session. Refresh tokens are single use, so dropping a refresh's result would leave its session unable to refresh again.
+The interceptor hands a refresh's result to `TokenStore.replace(_:with:)` and ends a session through `TokenStore.remove(_:)`, both with the credential concerned. `SingleTokenStore` acts on them only while `token` is still that credential, so a credential stored meanwhile (for example a new login) wins. A store that holds several sessions (for example a logged-in token and a weaker one used before login, sending the strongest) implements them to update or end that credential's own session, as an actor with no `await` inside them so each check-and-write is one step. Refresh tokens are single use, so dropping a refresh's result would leave its session unable to refresh again.
 
 ## Testing
 

@@ -8,47 +8,6 @@
 import OSLog
 import Foundation
 
-public protocol TokenRefresher<Credential>: Sendable {
-    associatedtype Credential: BearerCredential
-    /// Returns a new credential for `credential` using its refresh token (RFC 6749 §6).
-    func refresh(_ credential: Credential) async throws -> Credential
-}
-
-/// Where the interceptors read and write the credential. A class, so every interceptor given the same store sees the
-/// same credential.
-public protocol TokenStore<Credential>: AnyObject {
-    associatedtype Credential: BearerCredential
-    /// The credential requests are sent with.
-    var token: Credential? { get set }
-
-    /// Stores `refreshed`, the credential ``RefreshTokenInterceptor`` got by refreshing `stale`.
-    ///
-    /// The default implementation stores it only while ``token`` is still `stale`: a credential stored in the meantime
-    /// (e.g. a new login) wins over the refresh. A store holding several sessions can store it under `stale`'s session
-    /// instead: refresh tokens are single use, so a refresh result that isn't stored leaves its session unable to
-    /// refresh again.
-    func replace(_ stale: Credential, with refreshed: Credential)
-
-    /// Ends the session of `credential`, whose refresh was refused (see ``SignOutPolicy``) or whose refreshed token was
-    /// rejected too (see ``RefreshTokenConfiguration/signOutOnUnauthorizedAfterRefresh``).
-    ///
-    /// The default implementation sets ``token`` to `nil` only while it is still `credential`, so a session stored in
-    /// the meantime isn't ended. A store holding several sessions can end `credential`'s session only.
-    func remove(_ credential: Credential)
-}
-
-extension TokenStore {
-    public func replace(_ stale: Credential, with refreshed: Credential) {
-        guard token?.bearerToken == stale.bearerToken else { return }
-        token = refreshed
-    }
-
-    public func remove(_ credential: Credential) {
-        guard token?.bearerToken == credential.bearerToken else { return }
-        token = nil
-    }
-}
-
 /// Refreshes the token when a request fails with a status the ``RefreshTrigger`` accepts (any `401` by default), then
 /// sends the request once more.
 ///
@@ -61,7 +20,7 @@ extension TokenStore {
 ///
 /// What happens when the refresh fails, or the retried request is still unauthorized, is set by
 /// ``RefreshTokenConfiguration``; its defaults sign the user out in both cases.
-public class RefreshTokenInterceptor<Refresher: TokenRefresher, Store: TokenStore>: HttpInterceptor
+public final class RefreshTokenInterceptor<Refresher: TokenRefresher, Store: TokenStore>: HttpInterceptor, Sendable
 where Refresher.Credential == Store.Credential {
     public typealias Configuration = RefreshTokenConfiguration
 
@@ -86,7 +45,7 @@ where Refresher.Credential == Store.Credential {
             try await refreshBeforeSending(proactiveRefresh)
         }
 
-        guard let sentCredential = tokenStore.token, sentCredential.refreshToken != nil else {
+        guard let sentCredential = await tokenStore.token, sentCredential.refreshToken != nil else {
             return try await chain(request)
         }
 
@@ -109,7 +68,7 @@ where Refresher.Credential == Store.Credential {
     /// single session holds none, and ``AuthError/signedOut`` is thrown.
     private func refreshBeforeSending(_ policy: ProactiveRefreshPolicy) async throws {
         var signedOut: Set<String> = []
-        while let credential = tokenStore.token,
+        while let credential = await tokenStore.token,
             credential.refreshToken != nil,
             !signedOut.contains(credential.bearerToken),
             policy.needsRefresh(credential)
@@ -124,11 +83,11 @@ where Refresher.Credential == Store.Credential {
                     return
                 }
                 logger.warning("Error refreshing token before sending, signing out: \(error)")
-                tokenStore.remove(credential)
+                await tokenStore.remove(credential)
                 signedOut.insert(credential.bearerToken)
             }
         }
-        if !signedOut.isEmpty, tokenStore.token == nil {
+        if !signedOut.isEmpty, await tokenStore.token == nil {
             throw AuthError.signedOut
         }
     }
@@ -138,7 +97,7 @@ where Refresher.Credential == Store.Credential {
         request: HttpRequest,
         chain: (HttpRequest) async throws -> HttpResponse
     ) async throws -> HttpResponse {
-        if let current = tokenStore.token, current.bearerToken == sentCredential.bearerToken {
+        if let current = await tokenStore.token, current.bearerToken == sentCredential.bearerToken {
             do {
                 try await refresh(current)
             } catch {
@@ -147,7 +106,7 @@ where Refresher.Credential == Store.Credential {
                     throw error
                 }
                 logger.warning("Error refreshing token, signing out user: \(error)")
-                tokenStore.remove(current)
+                await tokenStore.remove(current)
                 throw AuthError.signedOut
             }
         } else {
@@ -155,7 +114,7 @@ where Refresher.Credential == Store.Credential {
             logger.info("Token was already replaced, retrying with the current one")
         }
 
-        let retriedCredential = tokenStore.token
+        let retriedCredential = await tokenStore.token
         do {
             return try await chain(request)
         } catch let error as HttpStatusError
@@ -164,7 +123,7 @@ where Refresher.Credential == Store.Credential {
             // There is nothing more we can do, log the user out.
             logger.info("Received status 401 after refreshing token, signing out user")
             if let retriedCredential {
-                tokenStore.remove(retriedCredential)
+                await tokenStore.remove(retriedCredential)
             }
             throw AuthError.signedOut
         }
@@ -184,7 +143,7 @@ where Refresher.Credential == Store.Credential {
             refresher: tokenRefresher,
             retryPolicy: configuration.retryPolicy
         )
-        tokenStore.replace(credential, with: refreshed)
+        await tokenStore.replace(credential, with: refreshed)
         logger.info("Successfully refreshed token")
     }
 }

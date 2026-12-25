@@ -28,9 +28,9 @@ struct RefreshTokenPolicyTests {
     private static let invalidGrant = status(400, body: #"{"error":"invalid_grant","error_description":"used"}"#)
 
     /// Fails with `failure` while the store holds the old token, succeeds otherwise.
-    private func chain(_ store: MockTokenStore, failure: HttpStatusError = Self.invalidToken) -> (HttpRequest) async throws -> HttpResponse {
+    private func chain(_ store: SingleTokenStore<OAuth2Token>, failure: HttpStatusError = Self.invalidToken) -> (HttpRequest) async throws -> HttpResponse {
         { [ok] _ in
-            if store.token == MockTokenStore.oldToken { throw failure }
+            if await store.token == MockTokens.oldToken { throw failure }
             return ok
         }
     }
@@ -39,20 +39,20 @@ struct RefreshTokenPolicyTests {
 
     @Test
     func retriesRefreshOn503() async throws {
-        let refresher = MockTokenRefresher(results: [.failure(Self.status(503)), .failure(Self.status(503)), .success(MockTokenStore.newToken)])
-        let store = MockTokenStore()
+        let refresher = MockTokenRefresher(results: [.failure(Self.status(503)), .failure(Self.status(503)), .success(MockTokens.newToken)])
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         _ = try await interceptor.intercept(request: request, chain: chain(store))
 
-        #expect(refresher.callCount == 3)
-        #expect(store.token == MockTokenStore.newToken)
+        #expect(await refresher.callCount == 3)
+        #expect(await store.token == MockTokens.newToken)
     }
 
     @Test
     func stopsRetryingAfterMaxRetriesAndKeepsSession() async throws {
         let refresher = MockTokenRefresher(results: [.failure(Self.status(503))])
-        let store = MockTokenStore()
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         let error = await #expect(throws: HttpStatusError.self) {
@@ -60,35 +60,35 @@ struct RefreshTokenPolicyTests {
         }
 
         #expect(error?.status == 503)
-        #expect(refresher.callCount == 3)
-        #expect(store.token == MockTokenStore.oldToken)
+        #expect(await refresher.callCount == 3)
+        #expect(await store.token == MockTokens.oldToken)
     }
 
     @Test
     func doesNotRetryByDefault() async throws {
-        let refresher = MockTokenRefresher(results: [.failure(Self.status(503)), .success(MockTokenStore.newToken)])
-        let store = MockTokenStore()
+        let refresher = MockTokenRefresher(results: [.failure(Self.status(503)), .success(MockTokens.newToken)])
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store)
 
         await #expect(throws: AuthError.signedOut) {
             _ = try await interceptor.intercept(request: request, chain: chain(store, failure: Self.status(401)))
         }
 
-        #expect(refresher.callCount == 1)
-        #expect(store.token == nil)
+        #expect(await refresher.callCount == 1)
+        #expect(await store.token == nil)
     }
 
     @Test
     func doesNotRetryOtherStatuses() async throws {
-        let refresher = MockTokenRefresher(results: [.failure(Self.status(500)), .success(MockTokenStore.newToken)])
-        let store = MockTokenStore()
+        let refresher = MockTokenRefresher(results: [.failure(Self.status(500)), .success(MockTokens.newToken)])
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         await #expect(throws: HttpStatusError.self) {
             _ = try await interceptor.intercept(request: request, chain: chain(store))
         }
 
-        #expect(refresher.callCount == 1)
+        #expect(await refresher.callCount == 1)
     }
 
     // MARK: Sign-out policy
@@ -96,7 +96,7 @@ struct RefreshTokenPolicyTests {
     @Test
     func keepsSessionOnNetworkError() async throws {
         let refresher = MockTokenRefresher(results: [.failure(URLError(.notConnectedToInternet))])
-        let store = MockTokenStore()
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         let error = await #expect(throws: URLError.self) {
@@ -104,39 +104,39 @@ struct RefreshTokenPolicyTests {
         }
 
         #expect(error?.code == .notConnectedToInternet)
-        #expect(store.token == MockTokenStore.oldToken)
+        #expect(await store.token == MockTokens.oldToken)
     }
 
     @Test
     func signsOutOnInvalidGrant() async throws {
         let refresher = MockTokenRefresher(results: [.failure(Self.invalidGrant)])
-        let store = MockTokenStore()
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         await #expect(throws: AuthError.signedOut) {
             _ = try await interceptor.intercept(request: request, chain: chain(store))
         }
 
-        #expect(store.token == nil)
+        #expect(await store.token == nil)
     }
 
     @Test
     func keepsSessionOnOtherOAuthErrors() async throws {
         let refresher = MockTokenRefresher(results: [.failure(Self.status(400, body: #"{"error":"invalid_request"}"#))])
-        let store = MockTokenStore()
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         await #expect(throws: HttpStatusError.self) {
             _ = try await interceptor.intercept(request: request, chain: chain(store))
         }
 
-        #expect(store.token == MockTokenStore.oldToken)
+        #expect(await store.token == MockTokens.oldToken)
     }
 
     @Test
     func keepsSessionOnUnauthorizedAfterRefreshWhenConfigured() async throws {
         let refresher = MockTokenRefresher()
-        let store = MockTokenStore()
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         var chainCalls = 0
@@ -149,7 +149,7 @@ struct RefreshTokenPolicyTests {
 
         #expect(error?.status == 401)
         #expect(chainCalls == 2)
-        #expect(store.token == MockTokenStore.newToken)
+        #expect(await store.token == MockTokens.newToken)
     }
 
     // MARK: Refresh trigger
@@ -157,7 +157,7 @@ struct RefreshTokenPolicyTests {
     @Test
     func invalidTokenChallengeIgnoresOtherUnauthorized() async throws {
         let refresher = MockTokenRefresher()
-        let store = MockTokenStore()
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         for failure in [Self.status(401), Self.status(401, headers: ["WWW-Authenticate": #"Bearer error="insufficient_scope""#])] {
@@ -167,14 +167,14 @@ struct RefreshTokenPolicyTests {
             #expect(error?.status == 401)
         }
 
-        #expect(!refresher.called)
-        #expect(store.token == MockTokenStore.oldToken)
+        #expect(await refresher.called == false)
+        #expect(await store.token == MockTokens.oldToken)
     }
 
     @Test
     func invalidTokenChallengeRefreshes() async throws {
         let refresher = MockTokenRefresher()
-        let store = MockTokenStore()
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         _ = try await interceptor.intercept(
@@ -182,24 +182,24 @@ struct RefreshTokenPolicyTests {
             chain: chain(store, failure: Self.status(401, headers: ["WWW-Authenticate": "Bearer error=invalid_token"]))
         )
 
-        #expect(refresher.refreshTokens == ["old-refresh"])
-        #expect(store.token == MockTokenStore.newToken)
+        #expect(await refresher.refreshTokens == ["old-refresh"])
+        #expect(await store.token == MockTokens.newToken)
     }
 
     // MARK: Single flight and stale tokens
 
     @Test
     func concurrentFailuresShareOneRefresh() async throws {
-        let refresher = MockTokenRefresher(results: [.success(MockTokenStore.newToken)], delay: 0.1)
-        let store = MockTokenStore()
-        let interceptor = UncheckedBox(RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration))
+        let refresher = MockTokenRefresher(results: [.success(MockTokens.newToken)], delay: 0.1)
+        let store = makeTokenStore()
+        let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             for _ in 0..<5 {
                 group.addTask {
                     let request = HttpRequest(urlRequest: URLRequest(url: URL.httpbin), body: nil)
-                    _ = try await interceptor.value.intercept(request: request) { _ in
-                        if store.token == MockTokenStore.oldToken { throw Self.invalidToken }
+                    _ = try await interceptor.intercept(request: request) { _ in
+                        if await store.token == MockTokens.oldToken { throw Self.invalidToken }
                         return HttpResponse(urlResponse: URLResponse(), data: Data())
                     }
                 }
@@ -207,63 +207,63 @@ struct RefreshTokenPolicyTests {
             try await group.waitForAll()
         }
 
-        #expect(refresher.callCount == 1)
-        #expect(store.token == MockTokenStore.newToken)
+        #expect(await refresher.callCount == 1)
+        #expect(await store.token == MockTokens.newToken)
     }
 
     @Test
     func requestSentWithReplacedTokenRetriesWithoutRefreshing() async throws {
         let refresher = MockTokenRefresher()
-        let store = MockTokenStore()
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         var chainCalls = 0
         _ = try await interceptor.intercept(request: request) { [ok] _ in
             chainCalls += 1
             if chainCalls == 1 {
-                store.token = MockTokenStore.newToken // another request refreshed while this one was out
+                await store.set(MockTokens.newToken) // another request refreshed while this one was out
                 throw Self.invalidToken
             }
             return ok
         }
 
-        #expect(!refresher.called)
+        #expect(await refresher.called == false)
         #expect(chainCalls == 2)
     }
 
     @Test
     func neverSendsAUsedRefreshTokenTwice() async throws {
-        let refresher = MockTokenRefresher(results: [.success(MockTokenStore.newToken), .failure(Self.invalidGrant)])
-        let store = MockTokenStore()
+        let refresher = MockTokenRefresher(results: [.success(MockTokens.newToken), .failure(Self.invalidGrant)])
+        let store = makeTokenStore()
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         _ = try await interceptor.intercept(request: request, chain: chain(store))
         // A request that read the store before the first refresh was stored comes back with the old token.
-        store.token = MockTokenStore.oldToken
+        await store.set(MockTokens.oldToken)
         _ = try await interceptor.intercept(request: request, chain: chain(store))
 
-        #expect(refresher.callCount == 1)
-        #expect(store.token == MockTokenStore.newToken)
+        #expect(await refresher.callCount == 1)
+        #expect(await store.token == MockTokens.newToken)
     }
 
     @Test
     func loginDuringRefreshWins() async throws {
-        let store = MockTokenStore()
-        let refresher = MockTokenRefresher(results: [.success(MockTokenStore.newToken)], delay: 0.05) {
-            store.token = MockTokenStore.loginToken
+        let store = makeTokenStore()
+        let refresher = MockTokenRefresher(results: [.success(MockTokens.newToken)], delay: 0.05) {
+            await store.set(MockTokens.loginToken)
         }
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
         _ = try await interceptor.intercept(request: request, chain: chain(store))
 
-        #expect(store.token == MockTokenStore.loginToken)
+        #expect(await store.token == MockTokens.loginToken)
     }
 
     @Test
     func failedRefreshDoesNotSignOutANewLogin() async throws {
-        let store = MockTokenStore()
+        let store = makeTokenStore()
         let refresher = MockTokenRefresher(results: [.failure(Self.invalidGrant)], delay: 0.05) {
-            store.token = MockTokenStore.loginToken
+            await store.set(MockTokens.loginToken)
         }
         let interceptor = RefreshTokenInterceptor(refresher: refresher, tokenStore: store, configuration: oauthConfiguration)
 
@@ -271,11 +271,6 @@ struct RefreshTokenPolicyTests {
             _ = try await interceptor.intercept(request: request, chain: chain(store))
         }
 
-        #expect(store.token == MockTokenStore.loginToken)
+        #expect(await store.token == MockTokens.loginToken)
     }
-}
-
-private final class UncheckedBox<Value>: @unchecked Sendable {
-    let value: Value
-    init(_ value: Value) { self.value = value }
 }

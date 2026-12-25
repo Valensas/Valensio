@@ -33,6 +33,5 @@ let package = Package(
                 .copy("Resources/Sample File.txt")
             ]
         ),
-    ],
-    swiftLanguageModes: [.v5, .v6]
+    ]
 )
