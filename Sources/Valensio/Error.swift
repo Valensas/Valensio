@@ -13,6 +13,8 @@ public enum ClientError: Error {
     case noResponseData
     case unexpectedUrlResponse
     case noUrlResponse
+    /// An interceptor sent the request again, but its body can be read only once (e.g. a multipart body).
+    case bodyCannotBeResent
 }
 
 public enum FileError: Error {

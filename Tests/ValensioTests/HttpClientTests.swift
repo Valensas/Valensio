@@ -149,6 +149,55 @@ struct HttpClientTests {
         #expect(response.form?["boolValue"] == "true")
     }
 
+    /// An interceptor retrying a request (e.g. after a refresh, or with a new DPoP nonce) sends its body again.
+    @Test(arguments: [true, false])
+    func resendsBodyWhenAnInterceptorRetries(formEncoded: Bool) async throws {
+        final class SendTwice: HttpInterceptor {
+            func intercept(request: HttpRequest, chain: (HttpRequest) async throws -> HttpResponse) async throws -> HttpResponse {
+                _ = try await chain(request)
+                return try await chain(request)
+            }
+        }
+
+        let client = HttpClient(
+            decoder: JSONDecoder(),
+            encoder: formEncoded ? URLFormEncoder() : JSONEncoder(),
+            interceptors: [SendTwice()]
+        )
+        let request = SampleRequest(intValue: 10, stringValue: "hello", dateValue: Date(timeIntervalSince1970: 0), boolValue: true)
+        let response: HttpBinResponse<SampleRequest> = try await client.request(
+            method: .post,
+            url: baseUrl.appendingPathComponent("/post"),
+            body: request
+        )
+        if formEncoded {
+            #expect(response.form?["stringValue"] == "hello")
+        } else {
+            #expect(response.json == request)
+        }
+    }
+
+    /// A multipart body is written while it is sent, so it can't be sent twice: the retry throws instead of crashing.
+    @Test
+    func throwsWhenAnInterceptorRetriesAMultipartBody() async throws {
+        final class SendTwice: HttpInterceptor {
+            func intercept(request: HttpRequest, chain: (HttpRequest) async throws -> HttpResponse) async throws -> HttpResponse {
+                _ = try await chain(request)
+                return try await chain(request)
+            }
+        }
+
+        let client = HttpClient(decoder: JSONDecoder(), encoder: MultipartFormDataEncoder(), interceptors: [SendTwice()])
+        let file = File(data: Data("Hello World".utf8), filename: "file.txt")
+        await #expect(throws: ClientError.bodyCannotBeResent) {
+            let _: HttpBinResponse<Nothing> = try await client.request(
+                method: .post,
+                url: baseUrl.appendingPathComponent("/post"),
+                body: ["file": file]
+            )
+        }
+    }
+
     @Test
     func canUploadFile() async throws {
         let file = File(data: Data("Hello World".utf8), filename: "file.txt")

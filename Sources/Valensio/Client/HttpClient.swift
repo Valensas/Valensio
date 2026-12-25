@@ -94,11 +94,11 @@ open class HttpClient {
     }
 
     private func request(_ request: HttpRequest) async throws -> HttpResponse {
-        let uploader = RequestUploader(body: request.body?.stream)
-
         return try await runInterceptors(for: request, interceptors: interceptors) {
             let response: HttpResponse
-            if request.body != nil {
+            if let body = $0.body {
+                // A new uploader and stream for every send, so an interceptor can retry the request.
+                let uploader = RequestUploader(body: try body.streamForSending())
                 response = try await uploadRequest(request: $0, uploader: uploader)
             } else {
                 let (data, urlResponse) = try await session.data(for: $0.urlRequest)
