@@ -35,6 +35,11 @@ public final class DPoPProofFactory: Sendable {
         try await key().publicJWK
     }
 
+    /// The JWS `alg` proofs are signed with, e.g. `ES256`.
+    public func algorithm() async throws -> String {
+        try await key().algorithm
+    }
+
     /// A proof for a request (§4.2).
     ///
     /// - Parameters:

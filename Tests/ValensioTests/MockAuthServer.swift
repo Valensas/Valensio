@@ -72,6 +72,8 @@ final class MockAuthServer: HttpInterceptor, @unchecked Sendable {
     var refreshIncludesIDToken = true
     /// The `token_type` of issued tokens.
     var tokenType = "Bearer"
+    /// `dpop_signing_alg_values_supported` in the metadata, left out when `nil`.
+    var dpopAlgorithms: [String]?
     /// The `id_token` of the authorization code response.
     var codeExchangeIDToken: IDTokenResponse = .issued
     /// Changes the claims of every issued ID token.
@@ -135,6 +137,9 @@ final class MockAuthServer: HttpInterceptor, @unchecked Sendable {
         ]
         if includeRevocationEndpoint {
             metadata["revocation_endpoint"] = URL.httpbin.appendingPathComponent("revoke").absoluteString
+        }
+        if let dpopAlgorithms {
+            metadata["dpop_signing_alg_values_supported"] = dpopAlgorithms
         }
         if includeEndSessionEndpoint {
             metadata["end_session_endpoint"] = URL.httpbin.appendingPathComponent("endSession").absoluteString

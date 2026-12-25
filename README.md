@@ -293,6 +293,7 @@ let interceptors: [any HttpInterceptor] = [
 - **Token type.** A token response whose `token_type` isn't `DPoP` means the server didn't bind the token. Check it where the response is read: `try DPoPError.requireBoundToken(tokenType:)`. `OAuth2Client` does it for you when its configuration has `dpop`.
 - **Nonces.** The newest `DPoP-Nonce` a server sends, on any response, goes in the next proofs to that origin. A `use_dpop_nonce` answer (`400` from the authorization server, or a `401` `WWW-Authenticate: DPoP` challenge from a resource server) sends the request once more with the new nonce. Share one `DPoPNonceStore` between the interceptors.
 - **Placement.** Put `DPoPInterceptor` inside `RefreshTokenInterceptor`, so the request sent with a refreshed token gets a new proof. Use `appliesTo` to send the token and proofs only to the servers they are for.
+- **Algorithm.** Proofs are signed with ES256, the only algorithm the Secure Enclave can hold a key for. When the server lists the algorithms it accepts, in its metadata's `dpop_signing_alg_values_supported` or a challenge's `algs`, and ES256 isn't one of them, `DPoPError.unsupportedAlgorithm(algorithm:serverAlgorithms:)` is thrown instead of a rejected request.
 - **`iat`.** The server checks the proof's `iat` against its own clock, unless it uses nonces. Pass `now:` to `DPoPProofFactory` to correct a known clock offset.
 
 With `OAuth2Client` (and so `OIDCClient`), set `dpop` on the configuration and add the interceptor to its client:

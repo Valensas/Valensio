@@ -87,6 +87,7 @@ public final class OAuth2Client: TokenRefresher, @unchecked Sendable {
             parameters["code_challenge"] = pkce.codeChallenge
             parameters["code_challenge_method"] = PKCE.method
         }
+        try await requireSupportedDPoPAlgorithm(metadata)
         if let dpop = configuration.dpop, dpop.bindsAuthorizationCode {
             parameters["dpop_jkt"] = try await dpop.proofFactory.publicJWK().thumbprint // RFC 9449 §10
         }
@@ -188,11 +189,16 @@ public final class OAuth2Client: TokenRefresher, @unchecked Sendable {
     ///
     /// With ``DPoPOptions/requiresBoundTokens``, a response whose `token_type` isn't `DPoP` throws
     /// ``DPoPError/tokenNotBound(tokenType:)`` (RFC 9449 §5).
+    ///
+    /// With ``OAuth2Configuration/dpop``, a server whose `dpop_signing_alg_values_supported` (RFC 9449 §5.1) leaves out
+    /// the key's algorithm throws ``DPoPError/unsupportedAlgorithm(algorithm:serverAlgorithms:)`` before anything is
+    /// sent.
     public func requestToken<Token: Decodable>(
         parameters: [String: String],
         as type: Token.Type = Token.self
     ) async throws -> Token {
         let metadata = try await metadata()
+        try await requireSupportedDPoPAlgorithm(metadata)
         var body = parameters
         var headers: [String: String] = [:]
         configuration.clientAuthentication.apply(clientId: configuration.clientId, body: &body, headers: &headers)
@@ -206,6 +212,16 @@ public final class OAuth2Client: TokenRefresher, @unchecked Sendable {
             try DPoPError.requireBoundToken(tokenType: response.tokenType)
         }
         return response.token
+    }
+
+    /// Throws when the server lists the algorithms it accepts DPoP proofs signed with (RFC 9449 §5.1) and the key's
+    /// isn't one of them. A server listing none accepts any.
+    private func requireSupportedDPoPAlgorithm(_ metadata: AuthorizationServerMetadata) async throws {
+        guard let dpop = configuration.dpop, let supported = metadata.dpopSigningAlgValuesSupported else { return }
+        let algorithm = try await dpop.proofFactory.algorithm()
+        guard supported.contains(algorithm) else {
+            throw DPoPError.unsupportedAlgorithm(algorithm: algorithm, serverAlgorithms: supported)
+        }
     }
 
     // MARK: Revocation

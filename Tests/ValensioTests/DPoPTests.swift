@@ -436,6 +436,33 @@ struct DPoPInterceptorTests {
     }
 
     @Test
+    func throwsWhenTheChallengeDoesntAcceptTheKeysAlgorithm() async throws {
+        let challenge = HttpStatusError(
+            status: 401,
+            data: Data(),
+            headers: ["WWW-Authenticate": #"DPoP error="invalid_dpop_proof", algs="RS256 PS256""#]
+        )
+        let server = FakeServer([.error(challenge)])
+        let interceptor = DPoPInterceptor(tokenStore: makeTokenStore(), proofFactory: factory)
+
+        await #expect(throws: DPoPError.unsupportedAlgorithm(algorithm: "ES256", serverAlgorithms: ["RS256", "PS256"])) {
+            try await Self.send(through: interceptor, to: server)
+        }
+    }
+
+    @Test(arguments: [
+        (#"DPoP realm="api", algs="ES256 RS256", error="invalid_token""#, ["ES256", "RS256"]),
+        (#"DPoP algs=ES256"#, ["ES256"]),
+        (#"Bearer realm="api", DPoP algs="PS256""#, ["PS256"]),
+        (#"DPoP error="invalid_token""#, nil),
+        (#"DPoP algs="""#, nil),
+    ] as [(String, [String]?)])
+    func readsTheChallengesAlgorithms(challenge: String, algorithms: [String]?) {
+        let error = HttpStatusError(status: 401, data: Data(), headers: ["WWW-Authenticate": challenge])
+        #expect(DPoPInterceptor.acceptedAlgorithms(error) == algorithms)
+    }
+
+    @Test
     func refreshedTokenIsSentWithANewProof() async throws {
         let invalidToken = HttpStatusError(
             status: 401,
@@ -523,6 +550,32 @@ struct DPoPOAuth2ClientTests {
         await #expect(throws: DPoPError.tokenNotBound(tokenType: "Bearer")) {
             _ = try await client.refresh(refreshToken: "refresh-1", as: OAuth2Token.self)
         }
+    }
+
+    @Test
+    func refusesAServerThatDoesntAcceptTheKeysAlgorithm() async throws {
+        let server = MockAuthServer()
+        server.tokenType = "DPoP"
+        server.dpopAlgorithms = ["RS256", "PS256"] // RFC 9449 §5.1
+        let client = makeClient(server)
+        let unsupported = DPoPError.unsupportedAlgorithm(algorithm: "ES256", serverAlgorithms: ["RS256", "PS256"])
+
+        await #expect(throws: unsupported) {
+            _ = try await client.makeAuthorizationRequest()
+        }
+        await #expect(throws: unsupported) {
+            _ = try await client.refresh(refreshToken: "refresh-1", as: OAuth2Token.self)
+        }
+        #expect(server.requests(to: "/token").isEmpty)
+    }
+
+    @Test
+    func acceptsAServerListingTheKeysAlgorithm() async throws {
+        let server = MockAuthServer()
+        server.tokenType = "DPoP"
+        server.dpopAlgorithms = ["RS256", "ES256"]
+        let token: OAuth2Token = try await makeClient(server).refresh(refreshToken: "refresh-1")
+        #expect(token.tokenType == "DPoP")
     }
 
     @Test

@@ -18,6 +18,10 @@ import OSLog
 /// Nonces: the newest `DPoP-Nonce` a server sends, on any response, goes in the next proofs to it (§8.2). When a
 /// server asks for a nonce (`use_dpop_nonce`: a `400` from an authorization server, §8, or a `401` challenge from a
 /// resource server, §9), the request is sent once more with a new proof carrying it.
+///
+/// A `WWW-Authenticate: DPoP` challenge whose `algs` (§7.1) leaves out the key's algorithm throws
+/// ``DPoPError/unsupportedAlgorithm(algorithm:serverAlgorithms:)`` instead of the response's error: every proof would be
+/// rejected.
 public final class DPoPInterceptor: HttpInterceptor, Sendable {
     public let proofFactory: DPoPProofFactory
     public let nonceStore: DPoPNonceStore
@@ -90,6 +94,13 @@ public final class DPoPInterceptor: HttpInterceptor, Sendable {
             return response
         } catch let error as HttpStatusError {
             await rememberNonce(error.header("DPoP-Nonce"), for: url)
+            if let accepted = Self.acceptedAlgorithms(error) {
+                let algorithm = try await proofFactory.algorithm()
+                if !accepted.contains(algorithm) {
+                    logger.error("Server accepts DPoP proofs signed with \(accepted) only, not \(algorithm)")
+                    throw DPoPError.unsupportedAlgorithm(algorithm: algorithm, serverAlgorithms: accepted)
+                }
+            }
             throw error
         }
     }
@@ -117,6 +128,21 @@ public final class DPoPInterceptor: HttpInterceptor, Sendable {
 
     private static func header(_ name: String, of response: HttpResponse) -> String? {
         (response.urlResponse as? HTTPURLResponse)?.value(forHTTPHeaderField: name)
+    }
+
+    /// The space-delimited `algs` of a `WWW-Authenticate` challenge (§7.1), quoted or not; `nil` without one.
+    static func acceptedAlgorithms(_ error: HttpStatusError) -> [String]? {
+        guard let challenge = error.header("WWW-Authenticate"),
+            let regex = try? NSRegularExpression(
+                pattern: #"(?:^|[\s,])algs\s*=\s*(?:"([^"]*)"|([^\s,"]+))"#,
+                options: .caseInsensitive
+            ),
+            let match = regex.firstMatch(in: challenge, range: NSRange(challenge.startIndex..., in: challenge))
+        else { return nil }
+        let range = [1, 2].lazy.map { match.range(at: $0) }.first { $0.location != NSNotFound }
+        guard let range, let value = Range(range, in: challenge) else { return nil }
+        let algorithms = challenge[value].split(separator: " ").map(String.init)
+        return algorithms.isEmpty ? nil : algorithms
     }
 
     /// `use_dpop_nonce` from an authorization server (a `400` error response, §8) or a resource server (a `401`
