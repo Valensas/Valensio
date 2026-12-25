@@ -361,7 +361,7 @@ private actor RefreshCoordinator<Refresher: TokenRefresher> {
     }
 }
 
-private extension String {
+extension String {
     /// Whether this `WWW-Authenticate` value has the auth-param `name=value` (quoted or not) in any challenge.
     func hasAuthParam(name: String, value: String) -> Bool {
         let pattern = "(^|[\\s,])\(NSRegularExpression.escapedPattern(for: name))\\s*=\\s*\"?"

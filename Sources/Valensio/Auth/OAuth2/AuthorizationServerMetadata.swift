@@ -16,19 +16,23 @@ public struct AuthorizationServerMetadata: Equatable, Codable, Sendable {
     public let tokenEndpoint: URL
     public let revocationEndpoint: URL?
     public let codeChallengeMethodsSupported: [String]?
+    /// The JWS algorithms the server accepts DPoP proofs signed with (RFC 9449 §5.1).
+    public let dpopSigningAlgValuesSupported: [String]?
 
     public init(
         issuer: URL? = nil,
         authorizationEndpoint: URL,
         tokenEndpoint: URL,
         revocationEndpoint: URL? = nil,
-        codeChallengeMethodsSupported: [String]? = nil
+        codeChallengeMethodsSupported: [String]? = nil,
+        dpopSigningAlgValuesSupported: [String]? = nil
     ) {
         self.issuer = issuer
         self.authorizationEndpoint = authorizationEndpoint
         self.tokenEndpoint = tokenEndpoint
         self.revocationEndpoint = revocationEndpoint
         self.codeChallengeMethodsSupported = codeChallengeMethodsSupported
+        self.dpopSigningAlgValuesSupported = dpopSigningAlgValuesSupported
     }
 }
 

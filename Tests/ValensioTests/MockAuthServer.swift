@@ -70,6 +70,10 @@ final class MockAuthServer: HttpInterceptor, @unchecked Sendable {
     var includeEndSessionEndpoint = true
     var refreshIncludesRefreshToken = true
     var refreshIncludesIDToken = true
+    /// The `token_type` of issued tokens.
+    var tokenType = "Bearer"
+    /// `dpop_signing_alg_values_supported` in the metadata, left out when `nil`.
+    var dpopAlgorithms: [String]?
     /// The `id_token` of the authorization code response.
     var codeExchangeIDToken: IDTokenResponse = .issued
     /// Changes the claims of every issued ID token.
@@ -134,6 +138,9 @@ final class MockAuthServer: HttpInterceptor, @unchecked Sendable {
         if includeRevocationEndpoint {
             metadata["revocation_endpoint"] = URL.httpbin.appendingPathComponent("revoke").absoluteString
         }
+        if let dpopAlgorithms {
+            metadata["dpop_signing_alg_values_supported"] = dpopAlgorithms
+        }
         if includeEndSessionEndpoint {
             metadata["end_session_endpoint"] = URL.httpbin.appendingPathComponent("endSession").absoluteString
         }
@@ -154,7 +161,7 @@ final class MockAuthServer: HttpInterceptor, @unchecked Sendable {
     }
 
     private func token(access: String, refresh: String?, idToken: String?) -> [String: Any] {
-        var token: [String: Any] = ["access_token": access, "token_type": "Bearer", "expires_in": 300]
+        var token: [String: Any] = ["access_token": access, "token_type": tokenType, "expires_in": 300]
         token["refresh_token"] = refresh
         token["id_token"] = idToken
         return token

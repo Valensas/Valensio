@@ -119,11 +119,7 @@ extension URLFormEncoder: HttpBodyEncoder {
             fatalError("Cannot extract percentEncodedQuery from URLComponents, this should not happen")
         }
 
-        return .init(
-            stream: InputStream(data: Data(encoded.utf8)),
-            contentType: "application/x-www-form-urlencoded",
-            write: nil
-        )
+        return HttpBody(data: Data(encoded.utf8), contentType: "application/x-www-form-urlencoded")
     }
 }
 

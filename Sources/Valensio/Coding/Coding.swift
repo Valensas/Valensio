@@ -22,11 +22,6 @@ public protocol HttpBodyEncoder {
 
 extension JSONEncoder: HttpBodyEncoder {
     public func encode<T>(_ value: T) throws -> HttpBody where T: Encodable {
-        let stream = InputStream(data: try encode(value))
-        return .init(
-            stream: stream,
-            contentType: "application/json",
-            write: nil
-        )
+        HttpBody(data: try encode(value), contentType: "application/json")
     }
 }

@@ -12,6 +12,7 @@ Valensio provides a small, composable API with a request pipeline, interceptors,
   - `BasicAuthInterceptor` — Adds HTTP Basic authentication.
   - `BearerTokenInterceptor` — Attaches bearer tokens from a token store.
   - `RefreshTokenInterceptor` — Automatically refreshes expired tokens on `401` responses and retries the request, signing out on failure. Requests failing together share one refresh, and a refresh token is never sent twice. When to refresh, when to sign out and whether to retry the refresh are configurable, and a token about to expire can be refreshed before the request is sent (see [Token refresh](#token-refresh)).
+  - `DPoPInterceptor` — Sends DPoP-bound tokens with a proof of possession per request, and handles server nonces (see [DPoP](#dpop)).
   - `SingleTokenStore` — An in-memory `TokenStore` holding one credential, shared between the bearer and refresh interceptors.
 - **OAuth 2.0** — `OAuth2Client`: authorization code grant with PKCE and `state`, refresh, revocation, public or confidential clients, and authorization server metadata discovery.
 - **OIDC** — `OIDCClient`, built on `OAuth2Client`: discovery, `openid` scope, `nonce`, ID token, and RP-initiated logout. Sign-in uses `WebAuthenticationSession`.
@@ -84,6 +85,7 @@ let created: Item = try await client.request(
 | Layer | Type | Specs |
 | --- | --- | --- |
 | Bearer auth | `BearerTokenInterceptor`, `RefreshTokenInterceptor` | RFC 6750 |
+| DPoP | `DPoPInterceptor`, `DPoPProofFactory`, `DPoPKeyStore`, `DPoPNonceStore` | RFC 9449, 7638 (thumbprint) |
 | OAuth 2.0 | `OAuth2Client`, `OAuth2Token` | RFC 6749, 7636 (PKCE), 7009 (revocation), 8414 (metadata) |
 | OIDC | `OIDCClient`, `OIDCToken` | OIDC Core, Discovery, RP-Initiated Logout |
 
@@ -265,6 +267,48 @@ A credential whose expiry is unknown, or that has no refresh token, is sent as i
 #### Stores holding several sessions
 
 The interceptor hands a refresh's result to `TokenStore.replace(_:with:)` and ends a session through `TokenStore.remove(_:)`, both with the credential concerned. `SingleTokenStore` acts on them only while `token` is still that credential, so a credential stored meanwhile (for example a new login) wins. A store that holds several sessions (for example a logged-in token and a weaker one used before login, sending the strongest) implements them to update or end that credential's own session, as an actor with no `await` inside them so each check-and-write is one step. Refresh tokens are single use, so dropping a refresh's result would leave its session unable to refresh again.
+
+### DPoP
+
+DPoP (RFC 9449) binds tokens to a key the client holds, so a leaked token is useless without the key. Every request carries a new proof: a JWT signed with the key, covering the request's method and URL (and the access token, when one is sent).
+
+```swift
+let keyStore = DPoPKeyStore(keychainService: "com.example.app.dpop") // P-256, in the Secure Enclave when there is one
+let proofs = DPoPProofFactory(keyStore: keyStore)
+let nonces = DPoPNonceStore()
+
+// Token requests: a proof, no access token.
+let authClient = HttpClient(decoder: decoder, encoder: URLFormEncoder(), interceptors: [
+    DPoPInterceptor(proofFactory: proofs, nonceStore: nonces),
+])
+
+// API requests: `Authorization: DPoP <token>` and a proof bound to it, in place of `BearerTokenInterceptor`.
+let interceptors: [any HttpInterceptor] = [
+    RefreshTokenInterceptor(refresher: MyTokenRefresher(client: authClient), tokenStore: store, configuration: config),
+    DPoPInterceptor(tokenStore: store, proofFactory: proofs, nonceStore: nonces, appliesTo: { $0.url?.host == "api.example.com" }),
+]
+```
+
+- **One key.** `DPoPKeyStore` makes the key once and keeps it in the Keychain (this device only, readable after first unlock); keep it across sign-outs. A public client's refresh token is bound to the key it was requested with, so its refresh requests must be signed with the same key: use one `DPoPProofFactory` for token and API requests. `reset()` makes a new key, which ends every session bound to the old one.
+- **Token type.** A token response whose `token_type` isn't `DPoP` means the server didn't bind the token. Check it where the response is read: `try DPoPError.requireBoundToken(tokenType:)`. `OAuth2Client` does it for you when its configuration has `dpop`.
+- **Nonces.** The newest `DPoP-Nonce` a server sends, on any response, goes in the next proofs to that origin. A `use_dpop_nonce` answer (`400` from the authorization server, or a `401` `WWW-Authenticate: DPoP` challenge from a resource server) sends the request once more with the new nonce. Share one `DPoPNonceStore` between the interceptors.
+- **Placement.** Put `DPoPInterceptor` inside `RefreshTokenInterceptor`, so the request sent with a refreshed token gets a new proof. Use `appliesTo` to send the token and proofs only to the servers they are for.
+- **Algorithm.** Proofs are signed with ES256, the only algorithm the Secure Enclave can hold a key for. When the server lists the algorithms it accepts, in its metadata's `dpop_signing_alg_values_supported` or a challenge's `algs`, and ES256 isn't one of them, `DPoPError.unsupportedAlgorithm(algorithm:serverAlgorithms:)` is thrown instead of a rejected request.
+- **`iat`.** The server checks the proof's `iat` against its own clock, unless it uses nonces. Pass `now:` to `DPoPProofFactory` to correct a known clock offset.
+
+With `OAuth2Client` (and so `OIDCClient`), set `dpop` on the configuration and add the interceptor to its client:
+
+```swift
+let oauth = OAuth2Client(
+    configuration: OAuth2Configuration(clientId: "app", appScheme: "myapp", dpop: DPoPOptions(proofFactory: proofs)),
+    metadata: .discovery(issuer: issuer),
+    interceptors: [DPoPInterceptor(proofFactory: proofs, nonceStore: nonces)]
+)
+```
+
+Authorization requests then carry `dpop_jkt` (the key's RFC 7638 thumbprint), and token responses that aren't `DPoP` throw `DPoPError.tokenNotBound`.
+
+Request bodies built from data (JSON, form) are sent again when an interceptor retries a request. A `multipart/form-data` body is written while it is sent, so a retry throws `ClientError.bodyCannotBeResent`.
 
 ## Testing
 
